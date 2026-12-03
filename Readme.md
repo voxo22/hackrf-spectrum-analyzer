@@ -12,6 +12,9 @@
 ### Detailed user manual with images:
 See [Wiki](https://github.com/voxo22/hackrf-spectrum-analyzer/wiki)
 
+### Video demo with manual:
+See [Youtube](https://www.youtube.com/playlist?list=PLCEZ7vF22z08)
+
 ### Features:
 - Make your HackRF a semi-profi spectrum / time-domain analyzer
 - LIVE spectrum RBW from 2.4 kHz to 2 MHz, I/Q replay RBW down to 50 Hz
