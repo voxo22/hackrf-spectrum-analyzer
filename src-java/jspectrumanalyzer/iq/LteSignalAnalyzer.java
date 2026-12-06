@@ -61,19 +61,17 @@ final class LteSignalAnalyzer {
 				if(confirmed<=0.10)continue;
 				List<SssDetection> sssCandidates=detectSssCandidates(inI,inQ,localAt,fft,id,orientation,4);
 				if(confirmed>best){best=confirmed;bestId=id;bestAt=(int)Math.round(localAt*sampleScale);bestOrientation=orientation==0?1:-1;}
-				if(sssCandidates.isEmpty()){candidates.add(new Candidate(id,confirmed,(int)Math.round(localAt*sampleScale),orientation==0?1:-1,-1,0,-1,false,-1,-1,MibData.EMPTY,peak.halfFrameSamples,peak.samplingPpm,peak.cfoHz));peaks++;continue;}
+				if(sssCandidates.isEmpty()){candidates.add(new Candidate(id,confirmed,(int)Math.round(localAt*sampleScale),orientation==0?1:-1,-1,0,-1,false,false,-1,-1,MibData.EMPTY,peak.halfFrameSamples,peak.samplingPpm,peak.cfoHz));peaks++;continue;}
 				for(int sssIndex=0;sssIndex<sssCandidates.size();sssIndex++){SssDetection sss=sssCandidates.get(sssIndex);
 				int pbch=-1,frameStart=-1;
 				if(sss.detected) {
-					int cp=sss.extendedCp?fft/4:Math.max(1,(int)Math.round(fft*10d/128d));
-					pbch=(int)Math.round((localAt+fft+cp)*sampleScale);
-					int shortCp=sss.extendedCp?fft/4:Math.max(1,(int)Math.round(fft*9d/128d));
-					frameStart=(int)Math.round((localAt-(sss.subframe==5?rate/200d:0d)
-							-(6d*fft+cp+6d*shortCp))*sampleScale);
+					double localFrameStart=frameStartFromPss(localAt,rate,fft,sss.subframe,sss.extendedCp,sss.tdd);
+					frameStart=(int)Math.round(localFrameStart*sampleScale);
+					pbch=(int)Math.round((localFrameStart+pbchUsefulOffset(fft,sss.extendedCp))*sampleScale);
 				}
 				MibData mib=MibData.EMPTY;
 				candidates.add(new Candidate(id,confirmed,(int)Math.round(localAt*sampleScale),orientation==0?1:-1,
-						sss.detected ? 3*sss.nid1+id : -1,sss.correlation,sss.subframe,sss.extendedCp,
+						sss.detected ? 3*sss.nid1+id : -1,sss.correlation,sss.subframe,sss.extendedCp,sss.tdd,
 						frameStart,pbch,mib,peak.halfFrameSamples,peak.samplingPpm,peak.cfoHz)); peaks++;
 				if(confirmed>best){best=confirmed;bestId=id;bestAt=(int)Math.round(localAt*sampleScale);bestOrientation=orientation==0?1:-1;}
 				}
@@ -96,11 +94,11 @@ final class LteSignalAnalyzer {
 			 * selects the SIB windows. */
 			boolean needFreshMib=lock==null||!lock.mib.valid||!lock.sib1.valid||(DECODE_FIRST_SI&&!lock.si.valid);
 			MibData fresh=needFreshMib&&mibPssAt>=0
-					?decodeMibFrames(inI,inQ,mibPssAt,rate,fft,candidate.pci,candidate.iqOrientation>0?0:1,candidate.extendedCp,candidate.halfFrameSamples)
+					?decodeMibFrames(inI,inQ,mibPssAt,rate,fft,candidate.pci,candidate.iqOrientation>0?0:1,candidate.extendedCp,candidate.tdd,candidate.halfFrameSamples)
 					:MibData.EMPTY;
 			MibData mib=fresh.valid?fresh:lock!=null?lock.mib:MibData.EMPTY;
 			Candidate timed=candidate;
-			if(mibPssAt>=0){int cp=candidate.extendedCp?fft/4:Math.max(1,(int)Math.round(fft*10d/128d)),shortCp=candidate.extendedCp?fft/4:Math.max(1,(int)Math.round(fft*9d/128d));int refinedFrame=(int)Math.round((mibPssAt-(6d*fft+cp+6d*shortCp))*sampleScale),refinedPbch=(int)Math.round((mibPssAt+fft+cp)*sampleScale);timed=candidate.withTiming(refinedFrame,refinedPbch);}
+			if(mibPssAt>=0){double localFrameStart=frameStartFromPss(mibPssAt,rate,fft,0,candidate.extendedCp,candidate.tdd);int refinedFrame=(int)Math.round(localFrameStart*sampleScale),refinedPbch=(int)Math.round((localFrameStart+pbchUsefulOffset(fft,candidate.extendedCp))*sampleScale);timed=candidate.withTiming(refinedFrame,refinedPbch);}
 			Candidate decodedCandidate=timed.withMib(mib);
 			if(mib.valid){
 				if(lock==null){lock=new CellLock();cellLocks.put(decodedCandidate.pci,lock);}
@@ -133,10 +131,22 @@ final class LteSignalAnalyzer {
 				diagnosticConstellationPorts,diagnosticConstellationEvm);
 	}
 
-	private static MibData decodeMibFrames(double[] inI,double[] inQ,int pssAt,int rate,int fft,int pci,int orientation,boolean extendedCp,double halfFrameSamples){
+	private static double frameStartFromPss(double pssAt,int rate,int fft,int half,boolean extendedCp,boolean tdd){
+		int longCp=extendedCp?fft/4:Math.max(1,(int)Math.round(fft*10d/128d));
+		int shortCp=extendedCp?fft/4:Math.max(1,(int)Math.round(fft*9d/128d));
+		int symbolsPerSlot=extendedCp?6:7;
+		double pssOffset=tdd?rate/1000d+longCp+2d*fft+2d*shortCp:longCp+(symbolsPerSlot-1d)*(fft+shortCp);
+		return pssAt-(half==5?rate/200d:0d)-pssOffset;
+	}
+	private static double pbchUsefulOffset(int fft,boolean extendedCp){
+		int symbolsPerSlot=extendedCp?6:7,longCp=extendedCp?fft/4:Math.max(1,(int)Math.round(fft*10d/128d)),shortCp=extendedCp?fft/4:Math.max(1,(int)Math.round(fft*9d/128d));
+		return symbolsPerSlot*fft+2d*longCp+(symbolsPerSlot-1d)*shortCp;
+	}
+
+	private static MibData decodeMibFrames(double[] inI,double[] inQ,int pssAt,int rate,int fft,int pci,int orientation,boolean extendedCp,boolean tdd,double halfFrameSamples){
 		double frame=2d*halfFrameSamples;double[][] pssReference=reference(ROOT[pci%3],fft);
 		double[][][] cached=new double[7][][];
-		for(int offset=-3;offset<=3;offset++){int expected=(int)Math.round(pssAt+offset*frame),at=refinePssAt(inI,inQ,pssReference,orientation,expected,fft);if(at>=fft&&at+6*fft<inI.length)cached[offset+3]=extractPbch(inI,inQ,at,fft,pci,orientation,extendedCp);}
+		for(int offset=-3;offset<=3;offset++){int expected=(int)Math.round(pssAt+offset*frame),at=refinePssAt(inI,inQ,pssReference,orientation,expected,fft);if(at>=fft&&at+6*fft<inI.length)cached[offset+3]=extractPbch(inI,inQ,at,rate,fft,pci,orientation,extendedCp,tdd);}
 		/* First try every complete, consecutive four-frame PBCH cycle. */
 		for(int first=0;first+3<cached.length;first++){boolean complete=true;for(int n=0;n<4;n++)if(cached[first+n]==null){complete=false;break;}if(!complete)continue;for(int mode=0;mode<cached[first].length;mode++){double[][] values=new double[4][];for(int n=0;n<4;n++)values[n]=cached[first+n][mode];MibData result=decodePbchFrames(values,pci,mode,4);if(result.valid)return result;}}
 		/* At capture edges keep only genuinely consecutive fallback runs. */
@@ -214,9 +224,11 @@ final class LteSignalAnalyzer {
 			for(int attempt=0;attempt<3;attempt++){
 				int cfiValue=attempt==0?preferred:(preferred==1?attempt+1:attempt==1?1:preferred==2?3:2);
 				CfiData cfi=indicated.valid&&indicated.cfi==cfiValue?indicated:new CfiData(true,cfiValue,0);
-				ControlRegionData control=controlRegion(cell,cfi);
+				int[] phichHypotheses=cell.tdd?new int[]{0,1,2}:new int[]{1};
+				for(int phichMi:phichHypotheses){
+				ControlRegionData control=controlRegion(cell,cfi,phichMi);
 				PdcchData pdcch=extractPdcchAt(iq,inputSamples,inputRate,cell,start,5,cfi,control);
-				DciData sibDci=findSib1Dci(pdcch.llr,pdcch.cceCount,cell.mib.bandwidthRb);
+				DciData sibDci=findSib1Dci(pdcch.llr,pdcch.cceCount,cell.mib.bandwidthRb,cell.tdd);
 				if(sibDci.valid)pdcch=pdcch.withSystemDci(sibDci);
 				boolean candidate=pdcch.systemDci.format1A;
 				boolean better=pdcch.valid&&(!best.valid||(candidate&&!best.systemDci.format1A)
@@ -227,6 +239,8 @@ final class LteSignalAnalyzer {
 					if(pdsch.valid){pdschList.add(pdsch);dciList.add(pdcch.systemDci);if(offset==bestOffset)cell.sib1Pdsch=pdsch;}
 				}
 				if(candidate)break;
+				}
+				if(best.systemDci.format1A)break;
 			}
 		}
 		cell.sib1Cfi=bestCfi;cell.sib1Pdcch=best;cell.sib1FrameOffset=bestOffset;if(!best.systemDci.format1A)return;if(!cell.sib1Pdsch.valid)cell.sib1Pdsch=extractSib1Pdsch(iq,inputSamples,inputRate,cell,cell.frameStartSample+bestOffset*frame,bestCfi,best.systemDci);cell.sib1Transport=decodeSib1Transports(pdschList,dciList);if(!cell.sib1Transport.valid&&lock!=null)cell.sib1Transport=lock.combineSib1(pdschList,dciList);cell.sib1=decodeSib1(cell.sib1Transport);if(cell.sib1.valid&&lock!=null)lock.clearSib1Combiner();
@@ -238,13 +252,14 @@ final class LteSignalAnalyzer {
 			int sfn=Math.floorMod(cell.mib.systemFrameNumber+offset,1024);if((sfn&7)!=0)continue;
 			double start=cell.frameStartSample+offset*frame;
 			for(int subframe=0;subframe<10;subframe++){
+				if(!isDownlinkSubframe(cell,subframe))continue;
 				if(subframe==5)continue; // SIB1 has its own fixed allocation in even radio frames.
 				double subframeStart=start+subframe*inputRate/1000d;if(subframeStart<0||subframeStart+inputRate/1000d>=inputSamples)continue;
 				CfiData indicated=decodeCfiAt(iq,inputSamples,inputRate,cell,start,subframe);int preferred=indicated.valid?indicated.cfi:1;
 				for(int attempt=0;attempt<3;attempt++){
 					int cfiValue=attempt==0?preferred:(preferred==1?attempt+1:attempt==1?1:preferred==2?3:2);
 					CfiData cfi=indicated.valid&&indicated.cfi==cfiValue?indicated:new CfiData(true,cfiValue,0);
-					PdcchData pdcch=extractPdcchAt(iq,inputSamples,inputRate,cell,start,subframe,cfi,controlRegion(cell,cfi));
+					PdcchData pdcch=extractPdcchAt(iq,inputSamples,inputRate,cell,start,subframe,cfi,controlRegion(cell,cfi,phichMi(cell,subframe)));
 					if(pdcch.systemDci.format1A&&!pdcch.systemDci.distributed){
 						PdschData pdsch=extractSiPdsch(iq,inputSamples,inputRate,cell,start,subframe,cfi,pdcch.systemDci);
 						if(pdsch.valid){pdschList.add(pdsch);dciList.add(pdcch.systemDci);}
@@ -266,8 +281,8 @@ final class LteSignalAnalyzer {
 		/* Inspect one paging occasion per live pass. Repeating all possible frames
 		 * in one pass delayed the constellation and load monitor by several seconds. */
 		for(int step=0;step<15;step++){int offset=-2+Math.floorMod(cell.pagingScanCursor+step,15),sfn=Math.floorMod(cell.mib.systemFrameNumber+offset,1024);if(sfn%frameInterval!=0)continue;double start=cell.frameStartSample+offset*frame;
-			for(int subframe:occasions){double at=start+subframe*inputRate/1000d;if(at<0||at+inputRate/1000d>=inputSamples)continue;CfiData indicated=decodeCfiAt(iq,inputSamples,inputRate,cell,start,subframe);int preferred=indicated.valid?indicated.cfi:1;
-				for(int attempt=0;attempt<3;attempt++){int cfiValue=attempt==0?preferred:(preferred==1?attempt+1:attempt==1?1:preferred==2?3:2);CfiData cfi=indicated.valid&&indicated.cfi==cfiValue?indicated:new CfiData(true,cfiValue,0);PdcchData pdcch=extractPdcchAt(iq,inputSamples,inputRate,cell,start,subframe,cfi,controlRegion(cell,cfi));DciData paging=findCommonDci(pdcch.llr,pdcch.cceCount,0xfffe);if(paging.valid){parseDci1A(paging,cell.mib.bandwidthRb);if(paging.format1A){cell.pagingEvents.add(sfn*10+subframe);break;}}}
+			for(int subframe:occasions){if(!isDownlinkSubframe(cell,subframe))continue;double at=start+subframe*inputRate/1000d;if(at<0||at+inputRate/1000d>=inputSamples)continue;CfiData indicated=decodeCfiAt(iq,inputSamples,inputRate,cell,start,subframe);int preferred=indicated.valid?indicated.cfi:1;
+				for(int attempt=0;attempt<3;attempt++){int cfiValue=attempt==0?preferred:(preferred==1?attempt+1:attempt==1?1:preferred==2?3:2);CfiData cfi=indicated.valid&&indicated.cfi==cfiValue?indicated:new CfiData(true,cfiValue,0);PdcchData pdcch=extractPdcchAt(iq,inputSamples,inputRate,cell,start,subframe,cfi,controlRegion(cell,cfi,phichMi(cell,subframe)));DciData paging=findCommonDci(pdcch.llr,pdcch.cceCount,0xfffe);if(paging.valid){parseDci1A(paging,cell.mib.bandwidthRb,cell.tdd);if(paging.format1A){cell.pagingEvents.add(sfn*10+subframe);break;}}}
 				cell.pagingScanCursor=Math.floorMod(offset+3,15);return;
 			}
 		}
@@ -278,7 +293,7 @@ final class LteSignalAnalyzer {
 		for(int q=0;q<guard;q++){carriers[nsc+q]=-nsc/2-guard+q;carriers[nsc+guard+q]=nsc/2+1+q;}
 		int longCp=cell.extendedCp?nfft/4:nfft*10/128,shortCp=cell.extendedCp?nfft/4:nfft*9/128;double scale=inputRate/(nfft*15000d);
 		int active=0,total=0,subframes=0;
-		for(int sf=0;sf<10;sf++){double useful=cell.frameStartSample+sf*inputRate/1000d+(longCp+3d*(nfft+shortCp))*scale;if(useful<0||useful+nfft*scale>=inputSamples)continue;
+		for(int sf=0;sf<10;sf++){if(!isDownlinkSubframe(cell,sf))continue;double useful=cell.frameStartSample+sf*inputRate/1000d+(longCp+3d*(nfft+shortCp))*scale;if(useful<0||useful+nfft*scale>=inputSamples)continue;
 			double[][] bins=ofdmBins(iq,inputSamples,inputRate,useful,nfft,carriers,cell.iqOrientation<0,cell.cfoHz);double noise=0;for(int q=nsc;q<carriers.length;q++)noise+=bins[0][q]*bins[0][q]+bins[1][q]*bins[1][q];noise/=Math.max(1,2*guard);double threshold=Math.max(1e-12,noise*3.5);
 			for(int prb=0;prb<rb;prb++){double power=0;for(int q=0;q<12;q++){int at=prb*12+q;power+=bins[0][at]*bins[0][at]+bins[1][at]*bins[1][at];}power/=12d;if(power>threshold)active++;total++;}subframes++;
 		}
@@ -360,9 +375,14 @@ final class LteSignalAnalyzer {
 	private static PdschData extractSib1Pdsch(byte[] iq,int inputSamples,int inputRate,Candidate cell,double frameStart,CfiData cfi,DciData dci){return extractSiPdsch(iq,inputSamples,inputRate,cell,frameStart,5,cfi,dci);}
 	@SuppressWarnings("unchecked") private static PdschData extractSiPdsch(byte[] iq,int inputSamples,int inputRate,Candidate cell,double frameStart,int subframe,CfiData cfi,DciData dci){int rb=cell.mib.bandwidthRb,nfft=lteFftSize(rb),nsc=12*rb,first=dci.rbStart*12,count=dci.rbLength*12;if(first<0||count<=0||first+count>nsc)return PdschData.EMPTY;int[] carriers=new int[count];for(int q=0;q<count;q++){int a=first+q;carriers[q]=a-nsc/2+(a>=nsc/2?1:0);}int longCp=cell.extendedCp?nfft/4:nfft*10/128,shortCp=cell.extendedCp?nfft/4:nfft*9/128;double scale=inputRate/(nfft*15000d),useful=frameStart+subframe*inputRate/1000d+longCp*scale;double[][][] grid=new double[14][][];for(int symbol=0;symbol<14;symbol++){if(symbol>0)useful+=(nfft+(symbol==7?longCp:shortCp))*scale;grid[symbol]=targetedBins(iq,inputSamples,inputRate,useful,nfft,carriers,cell.iqOrientation<0,cell.cfoHz);}List<PilotRow>[] rows=new List[4];for(int port=0;port<4;port++)rows[port]=new ArrayList<PilotRow>();for(int symbol:new int[]{0,1,4,7,8,11}){int slot=2*subframe+symbol/7,l=symbol%7;if(l==1&&cell.mib.antennaPorts<4)continue;if(l!=1&&symbol!=0&&symbol!=4&&symbol!=7&&symbol!=11)continue;int cinit=(1<<10)*(7*(slot+1)+l+1)*(2*cell.pci+1)+2*cell.pci+(cell.extendedCp?0:1);int[] seq=gold(cinit,440);int firstPort=l==1?2:0,lastPort=l==1?Math.min(4,cell.mib.antennaPorts):Math.min(2,cell.mib.antennaPorts);for(int port=firstPort;port<lastPort;port++){int v=port==0?(l==0?0:3):port==1?(l==0?3:0):port==2?0:3,residue=Math.floorMod(cell.pci+v,6),pilots=0;for(int q=0;q<count;q++)if(Math.floorMod(first+q,6)==residue)pilots++;double[][] channel=new double[3][pilots];int out=0;for(int q=0;q<count;q++){int absolute=first+q;if(Math.floorMod(absolute,6)!=residue)continue;int ordinal=(absolute-residue)/6,sequenceIndex=110-rb+ordinal;double rr=(1-2*seq[2*sequenceIndex])/Math.sqrt(2d),ri=(1-2*seq[2*sequenceIndex+1])/Math.sqrt(2d),yr=grid[symbol][0][q],yi=grid[symbol][1][q];channel[0][out]=carriers[q];channel[1][out]=yr*rr+yi*ri;channel[2][out]=yi*rr-yr*ri;out++;}if(out>0)rows[port].add(new PilotRow(symbol,channel));}}
 		List<double[]> received=new ArrayList<double[]>();for(int symbol=cfi.cfi;symbol<14;symbol++)for(int q=0;q<count;q++){int absolute=first+q;if(isCrsRe(cell,symbol,absolute))continue;
-			// In subframe 0 the central six RB are reserved by PSS/SSS and PBCH
-			// during symbols 5..10 and are not part of the PDSCH rate matching.
-			if(subframe==0&&symbol>=5&&symbol<=10&&absolute>=nsc/2-36&&absolute<nsc/2+36)continue;
+			// Synchronization signals occupy the central 62 subcarriers; PBCH
+			// occupies the central six RB in the first four symbols of slot 1.
+			boolean central62=absolute>=nsc/2-31&&absolute<nsc/2+31;
+			boolean central6Rb=absolute>=nsc/2-36&&absolute<nsc/2+36;
+			if(cell.tdd){
+				if(subframe==0&&symbol>=7&&symbol<=10&&central6Rb)continue;
+				if((subframe==0||subframe==5)&&symbol==13&&central62)continue;
+			}else if(subframe==0&&((symbol>=5&&symbol<=6&&central62)||(symbol>=7&&symbol<=10&&central6Rb)))continue;
 			received.add(new double[]{grid[symbol][0][q],grid[symbol][1][q],carriers[q],symbol});}int group=cell.mib.antennaPorts==4?4:cell.mib.antennaPorts==2?2:1;while(received.size()%group!=0)received.remove(received.size()-1);double[] soft=new double[received.size()*2];if(cell.mib.antennaPorts==1){for(int i=0;i<received.size();i++){double[] a=received.get(i),h=estimateRows(rows[0],(int)a[3],(int)a[2],(int)a[2]);double den=h[0]*h[0]+h[1]*h[1];if(den<1e-9)den=1;soft[2*i]=(a[0]*h[0]+a[1]*h[1])/den;soft[2*i+1]=(a[1]*h[0]-a[0]*h[1])/den;}}else for(int i=0;i<received.size();i+=2){double[] a=received.get(i),b=received.get(i+1);int within=cell.mib.antennaPorts==4?i%4:0,portA=cell.mib.antennaPorts==4&&within==2?1:0,portB=cell.mib.antennaPorts==4?(within==2?3:2):1;double[] h0=estimateRows(rows[portA],(int)a[3],(int)a[2],(int)b[2]),h1=estimateRows(rows[portB],(int)a[3],(int)a[2],(int)b[2]),pair=equalizeTransmitDiversityPair(a[0],a[1],b[0],b[1],h0[0],h0[1],h1[0],h1[1]);System.arraycopy(pair,0,soft,2*i,4);}int[] scrambling=gold(0xffff*(1<<14)+subframe*(1<<9)+cell.pci,soft.length);for(int i=0;i<soft.length;i++)if(scrambling[i]!=0)soft[i]=-soft[i];double sum=0;for(double value:soft)sum+=Math.abs(value);return new PdschData(true,received.size(),soft,sum/Math.max(1,soft.length),qpskEvm(soft));}
 	private static boolean isCrsRe(Candidate cell,int symbol,int absolute){
 		int l=symbol%7;
@@ -490,8 +510,21 @@ final class LteSignalAnalyzer {
 	static double[][] turboDeratematchForTest(double[] received,int k,int rv){return turboDeratematch(received,k,rv);}
 	static int[] turboDecodeForTest(double[][] streams,int k,int f1,int f2,int iterations){return turboDecode(streams,k,f1,f2,iterations);}
 	private static final class TurboParameters{final int f1,f2;TurboParameters(int f1,int f2){this.f1=f1;this.f2=f2;}}
-	private static ControlRegionData controlRegion(Candidate cell){return controlRegion(cell,cell.cfi);}
-	private static ControlRegionData controlRegion(Candidate cell,CfiData cfi){if(!cell.mib.valid||!cfi.valid)return ControlRegionData.EMPTY;int symbols=cfi.cfi+(cell.mib.bandwidthRb<=10?1:0),rb=cell.mib.bandwidthRb,total=0;for(int symbol=0;symbol<symbols;symbol++){if(symbol==0)total+=2*rb;else if(symbol==1)total+=(cell.mib.antennaPorts==4?2:3)*rb;else if(symbol==3&&cell.extendedCp)total+=2*rb;else total+=3*rb;}double[] ng={1d/6d,.5,1,2};int groups=(int)Math.ceil(ng[Math.max(0,Math.min(3,cell.mib.phichResource))]*rb/8d);if(cell.extendedCp)groups*=2;int usable=Math.max(0,total-4-3*groups);return new ControlRegionData(true,symbols,total,groups,usable,usable/9);}
+	private static final int[][] TDD_PHICH_MI={
+			{2,1,0,0,0,2,1,0,0,0},{0,1,0,0,1,0,1,0,0,1},
+			{0,0,0,1,0,0,0,0,1,0},{1,0,0,0,0,0,0,0,1,1},
+			{0,0,0,0,0,0,0,0,1,1},{0,0,0,0,0,0,0,0,1,0},
+			{1,1,0,0,0,1,1,0,0,1}};
+	private static final char[][] TDD_SUBFRAMES={
+			{'D','S','U','U','U','D','S','U','U','U'},{'D','S','U','U','D','D','S','U','U','D'},
+			{'D','S','U','D','D','D','S','U','D','D'},{'D','S','U','U','U','D','D','D','D','D'},
+			{'D','S','U','U','D','D','D','D','D','D'},{'D','S','U','D','D','D','D','D','D','D'},
+			{'D','S','U','U','U','D','S','U','U','D'}};
+	private static int phichMi(Candidate cell,int subframe){int config=cell.sib1.tddSubframeAssignment;return cell.tdd&&cell.sib1.valid&&cell.sib1.tddConfigPresent&&config>=0&&config<TDD_PHICH_MI.length?TDD_PHICH_MI[config][Math.floorMod(subframe,10)]:1;}
+	private static boolean isDownlinkSubframe(Candidate cell,int subframe){int config=cell.sib1.tddSubframeAssignment;return !cell.tdd||!cell.sib1.valid||!cell.sib1.tddConfigPresent||config<0||config>=TDD_SUBFRAMES.length||TDD_SUBFRAMES[config][Math.floorMod(subframe,10)]=='D';}
+	private static ControlRegionData controlRegion(Candidate cell){return controlRegion(cell,cell.cfi,phichMi(cell,0));}
+	private static ControlRegionData controlRegion(Candidate cell,CfiData cfi){return controlRegion(cell,cfi,1);}
+	private static ControlRegionData controlRegion(Candidate cell,CfiData cfi,int phichMi){if(!cell.mib.valid||!cfi.valid)return ControlRegionData.EMPTY;int symbols=cfi.cfi+(cell.mib.bandwidthRb<=10?1:0),rb=cell.mib.bandwidthRb,total=0;for(int symbol=0;symbol<symbols;symbol++){if(symbol==0)total+=2*rb;else if(symbol==1)total+=(cell.mib.antennaPorts==4?2:3)*rb;else if(symbol==3&&cell.extendedCp)total+=2*rb;else total+=3*rb;}double[] ng={1d/6d,.5,1,2};int groups=(int)Math.ceil(ng[Math.max(0,Math.min(3,cell.mib.phichResource))]*rb/8d);if(cell.extendedCp)groups*=2;groups*=Math.max(0,phichMi);int usable=Math.max(0,total-4-3*groups);return new ControlRegionData(true,symbols,total,groups,usable,usable/9);}
 
 	private static PdcchData extractPdcch(byte[] iq,int inputSamples,int inputRate,Candidate cell){
 		return extractPdcchAt(iq,inputSamples,inputRate,cell,cell.frameStartSample,0,cell.cfi,cell.control);
@@ -512,7 +545,7 @@ final class LteSignalAnalyzer {
 		double[][] symbolMetric=new double[2][symbols],bandMetric=new double[2][3];List<double[]> mapped=new ArrayList<double[]>();List<ControlReg> mappedRegs=new ArrayList<ControlReg>();for(int index=0;index<regs.size();index++)if(!removed[index]){ControlReg reg=regs.get(index);double[] soft=new double[8];if(cell.mib.antennaPorts==1){for(int q=0;q<4;q++){int a=reg.re[q];double[] h=estimateRows(channelRows[0],reg.symbol,carriers[a],carriers[a]);double den=h[0]*h[0]+h[1]*h[1];if(den<1e-9)den=1;soft[2*q]=(grid[reg.symbol][0][a]*h[0]+grid[reg.symbol][1][a]*h[1])/den;soft[2*q+1]=(grid[reg.symbol][1][a]*h[0]-grid[reg.symbol][0][a]*h[1])/den;}}else for(int q=0;q<4;q+=2){int a=reg.re[q],b=reg.re[q+1],portA=cell.mib.antennaPorts==4&&q==2?1:0,portB=cell.mib.antennaPorts==4?(q==2?3:2):1;double[] h0=estimateRows(channelRows[portA],reg.symbol,carriers[a],carriers[b]),h1=estimateRows(channelRows[portB],reg.symbol,carriers[a],carriers[b]);double[] pair=equalizeTransmitDiversityPair(grid[reg.symbol][0][a],grid[reg.symbol][1][a],grid[reg.symbol][0][b],grid[reg.symbol][1][b],h0[0],h0[1],h1[0],h1[1]);System.arraycopy(pair,0,soft,2*q,4);}mapped.add(soft);mappedRegs.add(reg);}
 		double[][] phaseStats=correctBlindQpskPhase(mapped,mappedRegs,symbols);for(int index=0;index<mapped.size();index++){ControlReg reg=mappedRegs.get(index);double[] soft=mapped.get(index);int band=Math.min(2,Math.max(0,3*reg.start/nsc));accumulateQpskMetric(soft,symbolMetric,reg.symbol);accumulateQpskMetric(soft,bandMetric,band);}
 		int m=mapped.size();if(m!=control.pdcchRegs)return PdcchData.EMPTY;double[][] shifted=new double[m][];for(int i=0;i<m;i++)shifted[i]=mapped.get(Math.floorMod(i-cell.pci,m));double[][] ordered=new double[m][];int rows=(m+31)/32,dummy=rows*32-m,out=0;int[] permutation={1,17,9,25,5,21,13,29,3,19,11,27,7,23,15,31,0,16,8,24,4,20,12,28,2,18,10,26,6,22,14,30};for(int column=0;column<32;column++)for(int row=0;row<rows;row++){int original=row*32+permutation[column];if(original>=dummy)ordered[original-dummy]=shifted[out++];}
-		double[] llr=new double[control.cceCount*72];int[] scramble=gold(subframe*512+cell.pci,llr.length);for(int reg=0;reg<control.cceCount*9;reg++)for(int bit=0;bit<8;bit++){int at=reg*8+bit;llr[at]=ordered[reg][bit]*(scramble[at]==0?1:-1);}double sum=0;for(double value:llr)sum+=Math.abs(value);DciData dci=findSystemDci(llr,control.cceCount);if(dci.valid)parseDci1A(dci,rb);return new PdcchData(true,control.cceCount,llr,sum/Math.max(1,llr.length),qpskEvm(llr),metricEvm(symbolMetric),metricEvm(bandMetric),phaseStats[0],phaseStats[1],phaseStats[2],dci);
+		double[] llr=new double[control.cceCount*72];int[] scramble=gold(subframe*512+cell.pci,llr.length);for(int reg=0;reg<control.cceCount*9;reg++)for(int bit=0;bit<8;bit++){int at=reg*8+bit;llr[at]=ordered[reg][bit]*(scramble[at]==0?1:-1);}double sum=0;for(double value:llr)sum+=Math.abs(value);DciData dci=findSystemDci(llr,control.cceCount);if(dci.valid)parseDci1A(dci,rb,cell.tdd);return new PdcchData(true,control.cceCount,llr,sum/Math.max(1,llr.length),qpskEvm(llr),metricEvm(symbolMetric),metricEvm(bandMetric),phaseStats[0],phaseStats[1],phaseStats[2],dci);
 	}
 	private static double[][] correctBlindQpskPhase(List<double[]> values,List<ControlReg> regs,int symbols){double[] real=new double[symbols],imag=new double[symbols],sumAmp=new double[symbols],sumAmp2=new double[symbols],count=new double[symbols];for(int r=0;r<values.size();r++){double[] soft=values.get(r);int symbol=regs.get(r).symbol;for(int q=0;q+1<soft.length;q+=2){double re=soft[q],im=soft[q+1],amp=Math.hypot(re,im);if(amp<1e-12)continue;double angle=4*Math.atan2(im,re);real[symbol]+=Math.cos(angle);imag[symbol]+=Math.sin(angle);sumAmp[symbol]+=amp;sumAmp2[symbol]+=amp*amp;count[symbol]++;}}double[] phase=new double[symbols],coherence=new double[symbols],amplitudeCv=new double[symbols];for(int s=0;s<symbols;s++){if(count[s]<1)continue;phase[s]=Math.atan2(Math.sin(Math.atan2(imag[s],real[s])-Math.PI),Math.cos(Math.atan2(imag[s],real[s])-Math.PI))/4;coherence[s]=Math.hypot(real[s],imag[s])/count[s];double mean=sumAmp[s]/count[s];amplitudeCv[s]=mean<1e-12?0:Math.sqrt(Math.max(0,sumAmp2[s]/count[s]-mean*mean))/mean;}for(int r=0;r<values.size();r++){int symbol=regs.get(r).symbol;if(coherence[symbol]<.10)continue;double c=Math.cos(phase[symbol]),s=Math.sin(phase[symbol]);double[] soft=values.get(r);for(int q=0;q+1<soft.length;q+=2){double re=soft[q],im=soft[q+1];soft[q]=re*c+im*s;soft[q+1]=im*c-re*s;}}return new double[][]{phase,coherence,amplitudeCv};}
 	private static void accumulateQpskMetric(double[] soft,double[][] metric,int group){for(int q=0;q+1<soft.length;q+=2){double ar=Math.abs(soft[q]),ai=Math.abs(soft[q+1]),d=ar-ai;metric[0][group]+=d*d;metric[1][group]+=ar*ar+ai*ai;}}
@@ -531,9 +564,9 @@ final class LteSignalAnalyzer {
 		int useful=m/9*9;int[] result=new int[useful];for(int q=0;q<useful;q++)result[q]=ordered[q].symbol*nsc+ordered[q].start;return result;
 	}
 	private static DciData findSystemDci(double[] control,int cceCount){return findCommonDci(control,cceCount,0xffff);}
-	private static DciData findSib1Dci(double[] control,int cceCount,int rb){
+	private static DciData findSib1Dci(double[] control,int cceCount,int rb,boolean tdd){
 		int bestDistance=17,bestFirst=-1,bestAggregation=0,bestPayload=0;int[] bestBits=null;String best="";
-		for(int aggregation:new int[]{8,4}){int candidates=aggregation==8?2:4;for(int m=0;m<candidates;m++){int first=m*aggregation;if(first+aggregation>Math.min(16,cceCount))continue;double[] received=new double[aggregation*72];System.arraycopy(control,first*72,received,0,received.length);for(int payload=16;payload<=32;payload++){int length=payload+16;double[][] streams=convDeratematch(received,length);int[] bits=viterbiTailBiting(streams,new int[]{0155,0117,0127});int distance=crcDistanceMasked(bits,payload,0xffff);if(distance<bestDistance){bestDistance=distance;bestFirst=first;bestAggregation=aggregation;bestPayload=payload;bestBits=bits;best="best d"+distance+" L"+aggregation+" CCE"+first+" payload "+payload;}if(distance==0){DciData dci=new DciData(true,first,aggregation,payload,bits,0);parseDci1A(dci,rb);if(dci.format1A&&!dci.distributed&&dci.mcs>=0&&dci.mcs<=28){diagnosticSib1Dci="OK "+best;return dci;}diagnosticSib1Dci="CRC OK but rejected L"+aggregation+" CCE"+first+" payload "+payload+" fmt "+dci.format1A+" dist "+dci.distributed+" mcs "+dci.mcs+" rb "+dci.rbStart+"+"+dci.rbLength;}}}}
+		for(int aggregation:new int[]{8,4}){int candidates=aggregation==8?2:4;for(int m=0;m<candidates;m++){int first=m*aggregation;if(first+aggregation>Math.min(16,cceCount))continue;double[] received=new double[aggregation*72];System.arraycopy(control,first*72,received,0,received.length);for(int payload=16;payload<=32;payload++){int length=payload+16;double[][] streams=convDeratematch(received,length);int[] bits=viterbiTailBiting(streams,new int[]{0155,0117,0127});int distance=crcDistanceMasked(bits,payload,0xffff);if(distance<bestDistance){bestDistance=distance;bestFirst=first;bestAggregation=aggregation;bestPayload=payload;bestBits=bits;best="best d"+distance+" L"+aggregation+" CCE"+first+" payload "+payload;}if(distance==0){DciData dci=new DciData(true,first,aggregation,payload,bits,0);parseDci1A(dci,rb,tdd);if(dci.format1A&&!dci.distributed&&dci.mcs>=0&&dci.mcs<=28){diagnosticSib1Dci="OK "+best;return dci;}diagnosticSib1Dci="CRC OK but rejected L"+aggregation+" CCE"+first+" payload "+payload+" fmt "+dci.format1A+" dist "+dci.distributed+" mcs "+dci.mcs+" rb "+dci.rbStart+"+"+dci.rbLength;}}}}
 		diagnosticSib1Dci=bestDistance<17?best:"no SI-RNTI candidates";return DciData.EMPTY;
 	}
 	private static DciData findCommonDci(double[] control,int cceCount,int rnti){for(int aggregation:new int[]{8,4}){int candidates=aggregation==8?2:4;for(int m=0;m<candidates;m++){int first=m*aggregation;if(first+aggregation>Math.min(16,cceCount))continue;double[] received=new double[aggregation*72];System.arraycopy(control,first*72,received,0,received.length);for(int payload=16;payload<=32;payload++){int length=payload+16;double[][] streams=convDeratematch(received,length);int[] bits=viterbiTailBiting(streams,new int[]{0155,0117,0127});if(crcValidMasked(bits,payload,rnti)){double reliability=0;for(double value:received)reliability+=Math.abs(value);return new DciData(true,first,aggregation,payload,bits,reliability/received.length);}}}}return DciData.EMPTY;}
@@ -543,7 +576,8 @@ final class LteSignalAnalyzer {
 	private static boolean crcValidMasked(int[] bits,int payload,int mask){int[] work=bits.clone();for(int i=0;i<16;i++)work[payload+i]^=(mask>>>(15-i))&1;for(int i=0;i<payload;i++)if(work[i]!=0){work[i]^=1;work[i+4]^=1;work[i+11]^=1;work[i+16]^=1;}for(int i=payload;i<payload+16;i++)if(work[i]!=0)return false;return true;}
 	static String sib1DciDiagnostics(){return diagnosticSib1Dci;}
 	private static int crcDistanceMasked(int[] bits,int payload,int mask){int[] work=bits.clone();for(int i=0;i<16;i++)work[payload+i]^=(mask>>>(15-i))&1;for(int i=0;i<payload;i++)if(work[i]!=0){work[i]^=1;work[i+4]^=1;work[i+11]^=1;work[i+16]^=1;}int distance=0;for(int i=payload;i<payload+16;i++)if(work[i]!=0)distance++;return distance;}
-	private static void parseDci1A(DciData dci,int rb){int allocationBits=0,values=rb*(rb+1)/2;while((1<<allocationBits)<values)allocationBits++;int needed=1+1+allocationBits+5+3+1+2+2;if(dci.payloadBits<needed||dci.bits[0]!=1)return;int at=1;dci.distributed=dci.bits[at++]!=0;int riv=readBits(dci.bits,at,allocationBits);at+=allocationBits;dci.riv=riv;dci.mcs=readBits(dci.bits,at,5);at+=5;dci.harq=readBits(dci.bits,at,3);at+=3;dci.ndi=dci.bits[at++];dci.rv=readBits(dci.bits,at,2);at+=2;dci.tpc=readBits(dci.bits,at,2);dci.nPrb1a=dci.bits[at+1];int q=riv/rb,r=riv%rb,start=r,length=q+1;if(length>rb-start){length=rb-q+1;start=rb-1-r;}if(start>=0&&length>0&&start+length<=rb){dci.rbStart=start;dci.rbLength=length;dci.format1A=true;}}
+	private static void parseDci1A(DciData dci,int rb){parseDci1A(dci,rb,false);}
+	private static void parseDci1A(DciData dci,int rb,boolean tdd){int allocationBits=0,values=rb*(rb+1)/2;while((1<<allocationBits)<values)allocationBits++;int harqBits=tdd?4:3,needed=1+1+allocationBits+5+harqBits+1+2+2;if(dci.payloadBits<needed||dci.bits[0]!=1)return;int at=1;dci.distributed=dci.bits[at++]!=0;int riv=readBits(dci.bits,at,allocationBits);at+=allocationBits;dci.riv=riv;dci.mcs=readBits(dci.bits,at,5);at+=5;dci.harq=readBits(dci.bits,at,harqBits);at+=harqBits;dci.ndi=dci.bits[at++];dci.rv=readBits(dci.bits,at,2);at+=2;int tpcAt=at;dci.tpc=readBits(dci.bits,at,2);at+=2;if(tdd&&dci.payloadBits>=at+2)dci.dai=readBits(dci.bits,at,2);dci.nPrb1a=dci.bits[tpcAt+1];int q=riv/rb,r=riv%rb,start=r,length=q+1;if(length>rb-start){length=rb-q+1;start=rb-1-r;}if(start>=0&&length>0&&start+length<=rb){dci.rbStart=start;dci.rbLength=length;dci.format1A=true;}}
 	private static int readBits(int[] bits,int at,int count){int value=0;for(int i=0;i<count;i++)value=(value<<1)|bits[at+i];return value;}
 	private static double[][] targetedBins(byte[] iq,int samples,int inputRate,double usefulStart,int fft,int[] carriers,boolean conjugate,double cfoHz){
 		double[][] out=new double[2][carriers.length];double nominalRate=fft*15000d;
@@ -567,10 +601,10 @@ final class LteSignalAnalyzer {
 		return out;
 	}
 
-	private static double[][] extractPbch(double[] inI,double[] inQ,int pssAt,int fft,int pci,int orientation,boolean extendedCp) {
-		OfdmGrid grid=OfdmGrid.build(inI,inQ,pssAt,fft,orientation,extendedCp);if(grid==null)return null;
+	private static double[][] extractPbch(double[] inI,double[] inQ,int pssAt,int rate,int fft,int pci,int orientation,boolean extendedCp,boolean tdd) {
+		OfdmGrid grid=OfdmGrid.build(inI,inQ,pssAt,rate,fft,orientation,extendedCp,tdd);if(grid==null)return null;
 		double[][] pss=grid.pss62(),received=new double[2][240]; int[] carriers=new int[240]; int out=0;
-		int pbchRow=grid.pssRow+1;
+		int pbchRow=extendedCp?6:7;
 		for(int symbol=0;symbol<4;symbol++) {
 			double[][] data=grid.symbol(pbchRow+symbol);
 			for(int m=0;m<72;m++) {
@@ -592,11 +626,11 @@ final class LteSignalAnalyzer {
 	}
 
 	private static final class OfdmGrid {
-		private final double[][][] symbols;private final int pssRow;
-		private OfdmGrid(double[][][] symbols,int pssRow){this.symbols=symbols;this.pssRow=pssRow;}
-		static OfdmGrid build(double[] inI,double[] inQ,int pssAt,int fft,int orientation,boolean extendedCp){int symbolsPerSlot=extendedCp?6:7,pssRow=symbolsPerSlot-1,longCp=extendedCp?fft/4:Math.max(1,(int)Math.round(fft*10d/128d)),shortCp=extendedCp?fft/4:Math.max(1,(int)Math.round(fft*9d/128d));int[] starts=new int[pssRow+6];starts[pssRow]=pssAt;for(int row=pssRow-1;row>=0;row--){int next=row+1;starts[row]=starts[next]-fft-(next%symbolsPerSlot==0?longCp:shortCp);}for(int row=pssRow+1;row<starts.length;row++)starts[row]=starts[row-1]+fft+(row%symbolsPerSlot==0?longCp:shortCp);if(starts[0]<0||starts[starts.length-1]+fft>inI.length)return null;double omega=cyclicPrefixOffset(inI,inQ,pssAt,fft,shortCp);double[][][] values=new double[starts.length][][];for(int row=0;row<starts.length;row++)values[row]=bins72(inI,inQ,starts[row],fft,orientation,omega,pssAt);return new OfdmGrid(values,pssRow);}
+		private final double[][][] symbols;private final double[][] pss;
+		private OfdmGrid(double[][][] symbols,double[][] pss){this.symbols=symbols;this.pss=pss;}
+		static OfdmGrid build(double[] inI,double[] inQ,int pssAt,int rate,int fft,int orientation,boolean extendedCp,boolean tdd){int symbolsPerSlot=extendedCp?6:7,longCp=extendedCp?fft/4:Math.max(1,(int)Math.round(fft*10d/128d)),shortCp=extendedCp?fft/4:Math.max(1,(int)Math.round(fft*9d/128d));int[] starts=new int[2*symbolsPerSlot];if(tdd){double frameStart=frameStartFromPss(pssAt,rate,fft,0,extendedCp,true);starts[0]=(int)Math.round(frameStart+longCp);for(int row=1;row<starts.length;row++)starts[row]=starts[row-1]+fft+(row==symbolsPerSlot?longCp:shortCp);}else{int pssRow=symbolsPerSlot-1;starts[pssRow]=pssAt;for(int row=pssRow-1;row>=0;row--){int next=row+1;starts[row]=starts[next]-fft-(next%symbolsPerSlot==0?longCp:shortCp);}for(int row=pssRow+1;row<starts.length;row++)starts[row]=starts[row-1]+fft+(row%symbolsPerSlot==0?longCp:shortCp);}if(starts[0]<0||starts[starts.length-1]+fft>inI.length)return null;double omega=cyclicPrefixOffset(inI,inQ,pssAt,fft,shortCp);double[][][] values=new double[starts.length][][];for(int row=0;row<starts.length;row++)values[row]=bins72(inI,inQ,starts[row],fft,orientation,omega,pssAt);double[][] pss62=bins(inI,inQ,pssAt,fft,orientation,omega,pssAt);return new OfdmGrid(values,pss62);}
 		double[][] symbol(int row){return row<0||row>=symbols.length?null:symbols[row];}
-		double[][] pss62(){double[][] result=new double[2][62],source=symbols[pssRow];for(int m=0;m<62;m++){result[0][m]=source[0][m+5];result[1][m]=source[1][m+5];}return result;}
+		double[][] pss62(){return pss;}
 	}
 
 	private static final class CrsChannelMap {
@@ -691,9 +725,12 @@ final class LteSignalAnalyzer {
 	private static List<SssDetection> detectSssCandidates(double[] inI,double[] inQ,int pssAt,int fft,int nid2,int orientation,int limit) {
 		double[][] pssBins=bins(inI,inQ,pssAt,fft,orientation),pssReference=pssFrequency(ROOT[nid2]); SssDetection best=SssDetection.EMPTY;
 		SssDetection[] byNid1=new SssDetection[168];
-		int[] cps={Math.max(1,(int)Math.round(fft*9d/128d)),Math.max(1,fft/4)};
-		for(int cpIndex=0;cpIndex<cps.length;cpIndex++) {
-			int sssAt=pssAt-fft-cps[cpIndex]; if(sssAt<0) continue;
+		int[] shortCps={Math.max(1,(int)Math.round(fft*9d/128d)),Math.max(1,fft/4)};
+		int[] longCps={Math.max(1,(int)Math.round(fft*10d/128d)),Math.max(1,fft/4)};
+		for(int duplex=0;duplex<2;duplex++) {
+		for(int cpIndex=0;cpIndex<shortCps.length;cpIndex++) {
+			boolean tdd=duplex==1;int spacing=tdd?3*fft+longCps[cpIndex]+2*shortCps[cpIndex]:fft+shortCps[cpIndex];
+			int sssAt=pssAt-spacing; if(sssAt<0) continue;
 			double[][] sssBins=bins(inI,inQ,sssAt,fft,orientation);
 			for(int nid1=0;nid1<168;nid1++) for(int half=0;half<2;half++) {
 				int[] ref=sssSequence(nid1,nid2,half); double dot=0,energy=0;
@@ -703,8 +740,10 @@ final class LteSignalAnalyzer {
 					double value=zr*pssReference[0][m]-zi*pssReference[1][m]; dot+=ref[m]*value; energy+=value*value;
 				}
 				double score=energy<=1e-12?0:Math.abs(dot)/Math.sqrt(62d*energy);
-				SssDetection candidate=new SssDetection(score>=0.60,nid1,score,half==0?0:5,cpIndex==1);if(byNid1[nid1]==null||score>byNid1[nid1].correlation)byNid1[nid1]=candidate;if(score>best.correlation)best=candidate;
+				SssDetection candidate=new SssDetection(score>=0.60,nid1,score,half==0?0:5,cpIndex==1,tdd);if(byNid1[nid1]==null||score>byNid1[nid1].correlation)byNid1[nid1]=candidate;if(score>best.correlation)best=candidate;
 			}
+		}
+		if(duplex==0){List<SssDetection> fdd=new ArrayList<SssDetection>();for(SssDetection candidate:byNid1)if(candidate!=null&&candidate.detected&&!candidate.tdd)fdd.add(candidate);if(!fdd.isEmpty()){Collections.sort(fdd,(a,b)->Double.compare(b.correlation,a.correlation));if(fdd.size()>limit)return new ArrayList<SssDetection>(fdd.subList(0,limit));return fdd;}}
 		}
 		List<SssDetection> result=new ArrayList<SssDetection>();for(SssDetection candidate:byNid1)if(candidate!=null&&candidate.detected)result.add(candidate);Collections.sort(result,(a,b)->Double.compare(b.correlation,a.correlation));if(result.size()>limit)return new ArrayList<SssDetection>(result.subList(0,limit));return result;
 	}
@@ -777,7 +816,7 @@ final class LteSignalAnalyzer {
 	}
 
 	static final class Candidate {
-		final int nid2,sample,iqOrientation,pci,subframe,frameStartSample,pbchSample; final double correlation,sssCorrelation,halfFrameSamples,samplingPpm,cfoHz; final boolean extendedCp; final MibData mib;
+		final int nid2,sample,iqOrientation,pci,subframe,frameStartSample,pbchSample; final double correlation,sssCorrelation,halfFrameSamples,samplingPpm,cfoHz; final boolean extendedCp,tdd; final MibData mib;
 		CfiData cfi=CfiData.EMPTY;
 		LoadData load=LoadData.EMPTY;
 		ControlRegionData control=ControlRegionData.EMPTY;
@@ -787,9 +826,9 @@ final class LteSignalAnalyzer {
 		CfiData siCfi=CfiData.EMPTY;PdcchData siPdcch=PdcchData.EMPTY;PdschData siPdsch=PdschData.EMPTY;Sib1TransportData siTransport=Sib1TransportData.EMPTY;SiData si=SiData.EMPTY;int siFrameOffset,siSubframe=-1;
 		int pagingScanCursor;
 		final List<Integer> pagingEvents=new ArrayList<Integer>();
-		Candidate(int nid2,double correlation,int sample,int iqOrientation,int pci,double sssCorrelation,int subframe,boolean extendedCp,int frameStartSample,int pbchSample,MibData mib,double halfFrameSamples,double samplingPpm,double cfoHz){this.nid2=nid2;this.correlation=correlation;this.sample=sample;this.iqOrientation=iqOrientation;this.pci=pci;this.sssCorrelation=sssCorrelation;this.subframe=subframe;this.extendedCp=extendedCp;this.frameStartSample=frameStartSample;this.pbchSample=pbchSample;this.mib=mib;this.halfFrameSamples=halfFrameSamples;this.samplingPpm=samplingPpm;this.cfoHz=cfoHz;}
-		Candidate withTiming(int frameStart,int pbch){Candidate result=new Candidate(nid2,correlation,sample,iqOrientation,pci,sssCorrelation,subframe,extendedCp,frameStart,pbch,mib,halfFrameSamples,samplingPpm,cfoHz);result.load=load;result.cfi=cfi;result.control=control;result.pdcch=pdcch;result.sib1Cfi=sib1Cfi;result.sib1Pdcch=sib1Pdcch;result.sib1FrameOffset=sib1FrameOffset;result.sib1Pdsch=sib1Pdsch;result.sib1Transport=sib1Transport;result.sib1=sib1;result.siCfi=siCfi;result.siPdcch=siPdcch;result.siPdsch=siPdsch;result.siTransport=siTransport;result.si=si;result.siFrameOffset=siFrameOffset;result.siSubframe=siSubframe;result.pagingScanCursor=pagingScanCursor;result.pagingEvents.addAll(pagingEvents);return result;}
-		Candidate withMib(MibData value){Candidate result=new Candidate(nid2,correlation,sample,iqOrientation,pci,sssCorrelation,subframe,extendedCp,frameStartSample,pbchSample,value,halfFrameSamples,samplingPpm,cfoHz);result.load=load;result.cfi=cfi;result.control=control;result.pdcch=pdcch;result.sib1Cfi=sib1Cfi;result.sib1Pdcch=sib1Pdcch;result.sib1FrameOffset=sib1FrameOffset;result.sib1Pdsch=sib1Pdsch;result.sib1Transport=sib1Transport;result.sib1=sib1;result.siCfi=siCfi;result.siPdcch=siPdcch;result.siPdsch=siPdsch;result.siTransport=siTransport;result.si=si;result.siFrameOffset=siFrameOffset;result.siSubframe=siSubframe;result.pagingScanCursor=pagingScanCursor;result.pagingEvents.addAll(pagingEvents);return result;}
+		Candidate(int nid2,double correlation,int sample,int iqOrientation,int pci,double sssCorrelation,int subframe,boolean extendedCp,boolean tdd,int frameStartSample,int pbchSample,MibData mib,double halfFrameSamples,double samplingPpm,double cfoHz){this.nid2=nid2;this.correlation=correlation;this.sample=sample;this.iqOrientation=iqOrientation;this.pci=pci;this.sssCorrelation=sssCorrelation;this.subframe=subframe;this.extendedCp=extendedCp;this.tdd=tdd;this.frameStartSample=frameStartSample;this.pbchSample=pbchSample;this.mib=mib;this.halfFrameSamples=halfFrameSamples;this.samplingPpm=samplingPpm;this.cfoHz=cfoHz;}
+		Candidate withTiming(int frameStart,int pbch){Candidate result=new Candidate(nid2,correlation,sample,iqOrientation,pci,sssCorrelation,subframe,extendedCp,tdd,frameStart,pbch,mib,halfFrameSamples,samplingPpm,cfoHz);result.load=load;result.cfi=cfi;result.control=control;result.pdcch=pdcch;result.sib1Cfi=sib1Cfi;result.sib1Pdcch=sib1Pdcch;result.sib1FrameOffset=sib1FrameOffset;result.sib1Pdsch=sib1Pdsch;result.sib1Transport=sib1Transport;result.sib1=sib1;result.siCfi=siCfi;result.siPdcch=siPdcch;result.siPdsch=siPdsch;result.siTransport=siTransport;result.si=si;result.siFrameOffset=siFrameOffset;result.siSubframe=siSubframe;result.pagingScanCursor=pagingScanCursor;result.pagingEvents.addAll(pagingEvents);return result;}
+		Candidate withMib(MibData value){Candidate result=new Candidate(nid2,correlation,sample,iqOrientation,pci,sssCorrelation,subframe,extendedCp,tdd,frameStartSample,pbchSample,value,halfFrameSamples,samplingPpm,cfoHz);result.load=load;result.cfi=cfi;result.control=control;result.pdcch=pdcch;result.sib1Cfi=sib1Cfi;result.sib1Pdcch=sib1Pdcch;result.sib1FrameOffset=sib1FrameOffset;result.sib1Pdsch=sib1Pdsch;result.sib1Transport=sib1Transport;result.sib1=sib1;result.siCfi=siCfi;result.siPdcch=siPdcch;result.siPdsch=siPdsch;result.siTransport=siTransport;result.si=si;result.siFrameOffset=siFrameOffset;result.siSubframe=siSubframe;result.pagingScanCursor=pagingScanCursor;result.pagingEvents.addAll(pagingEvents);return result;}
 	}
 	private static final class CellLock {
 		MibData mib=MibData.EMPTY;Sib1Data sib1=Sib1Data.EMPTY;SiData si=SiData.EMPTY;
@@ -811,9 +850,9 @@ final class LteSignalAnalyzer {
 	}
 	private static final class PssPeak { final int sample;final double correlation,halfFrameSamples,samplingPpm,cfoHz;PssPeak(int sample,double correlation,double halfFrameSamples,double samplingPpm,double cfoHz){this.sample=sample;this.correlation=correlation;this.halfFrameSamples=halfFrameSamples;this.samplingPpm=samplingPpm;this.cfoHz=cfoHz;} }
 	private static final class SssDetection {
-		static final SssDetection EMPTY=new SssDetection(false,-1,0,-1,false);
-		final boolean detected;final int nid1,subframe;final double correlation;final boolean extendedCp;
-		SssDetection(boolean detected,int nid1,double correlation,int subframe,boolean extendedCp){this.detected=detected;this.nid1=nid1;this.correlation=correlation;this.subframe=subframe;this.extendedCp=extendedCp;}
+		static final SssDetection EMPTY=new SssDetection(false,-1,0,-1,false,false);
+		final boolean detected;final int nid1,subframe;final double correlation;final boolean extendedCp,tdd;
+		SssDetection(boolean detected,int nid1,double correlation,int subframe,boolean extendedCp,boolean tdd){this.detected=detected;this.nid1=nid1;this.correlation=correlation;this.subframe=subframe;this.extendedCp=extendedCp;this.tdd=tdd;}
 	}
 	static final class MibData {
 		static final MibData EMPTY=new MibData(false,-1,-1,-1,false,-1);
@@ -823,7 +862,7 @@ final class LteSignalAnalyzer {
 	static final class CfiData {static final CfiData EMPTY=new CfiData(false,-1,0);final boolean valid;final int cfi;final double confidence;CfiData(boolean valid,int cfi,double confidence){this.valid=valid;this.cfi=cfi;this.confidence=confidence;}}
 	static final class ControlRegionData {static final ControlRegionData EMPTY=new ControlRegionData(false,0,0,0,0,0);final boolean valid;final int symbols,totalRegs,phichGroups,pdcchRegs,cceCount;ControlRegionData(boolean valid,int symbols,int totalRegs,int phichGroups,int pdcchRegs,int cceCount){this.valid=valid;this.symbols=symbols;this.totalRegs=totalRegs;this.phichGroups=phichGroups;this.pdcchRegs=pdcchRegs;this.cceCount=cceCount;}}
 	static final class PdcchData {static final PdcchData EMPTY=new PdcchData(false,0,new double[0],0,Double.POSITIVE_INFINITY,new double[0],new double[0],new double[0],new double[0],new double[0],DciData.EMPTY);final boolean valid;final int cceCount;final double[] llr,symbolEvm,bandEvm,symbolPhase,symbolCoherence,symbolAmplitudeCv;final double meanReliability,qpskEvm;final DciData systemDci;PdcchData(boolean valid,int cceCount,double[] llr,double meanReliability,double qpskEvm,double[] symbolEvm,double[] bandEvm,double[] symbolPhase,double[] symbolCoherence,double[] symbolAmplitudeCv,DciData systemDci){this.valid=valid;this.cceCount=cceCount;this.llr=llr;this.meanReliability=meanReliability;this.qpskEvm=qpskEvm;this.symbolEvm=symbolEvm;this.bandEvm=bandEvm;this.symbolPhase=symbolPhase;this.symbolCoherence=symbolCoherence;this.symbolAmplitudeCv=symbolAmplitudeCv;this.systemDci=systemDci;}PdcchData withSystemDci(DciData dci){return new PdcchData(valid,cceCount,llr,meanReliability,qpskEvm,symbolEvm,bandEvm,symbolPhase,symbolCoherence,symbolAmplitudeCv,dci);}}
-	static final class DciData {static final DciData EMPTY=new DciData(false,-1,0,0,new int[0],0);final boolean valid;final int firstCce,aggregation,payloadBits;final int[] bits;final double reliability;boolean format1A,distributed;int riv=-1,rbStart=-1,rbLength=-1,mcs=-1,harq=-1,ndi=-1,rv=-1,tpc=-1,nPrb1a=-1;DciData(boolean valid,int firstCce,int aggregation,int payloadBits,int[] bits,double reliability){this.valid=valid;this.firstCce=firstCce;this.aggregation=aggregation;this.payloadBits=payloadBits;this.bits=bits;this.reliability=reliability;}}
+	static final class DciData {static final DciData EMPTY=new DciData(false,-1,0,0,new int[0],0);final boolean valid;final int firstCce,aggregation,payloadBits;final int[] bits;final double reliability;boolean format1A,distributed;int riv=-1,rbStart=-1,rbLength=-1,mcs=-1,harq=-1,ndi=-1,rv=-1,tpc=-1,dai=-1,nPrb1a=-1;DciData(boolean valid,int firstCce,int aggregation,int payloadBits,int[] bits,double reliability){this.valid=valid;this.firstCce=firstCce;this.aggregation=aggregation;this.payloadBits=payloadBits;this.bits=bits;this.reliability=reliability;}}
 	static final class PdschData {static final PdschData EMPTY=new PdschData(false,0,new double[0],0,Double.POSITIVE_INFINITY);final boolean valid;final int resourceElements;final double[] llr;final double meanReliability,qpskEvm;PdschData(boolean valid,int resourceElements,double[] llr,double meanReliability,double qpskEvm){this.valid=valid;this.resourceElements=resourceElements;this.llr=llr;this.meanReliability=meanReliability;this.qpskEvm=qpskEvm;}}
 	static final class LoadData {static final LoadData EMPTY=new LoadData(false,0,0,0,0);final boolean valid;final int activePrbSamples,totalPrbSamples,subframes;final double percent;LoadData(boolean valid,int activePrbSamples,int totalPrbSamples,int subframes,double percent){this.valid=valid;this.activePrbSamples=activePrbSamples;this.totalPrbSamples=totalPrbSamples;this.subframes=subframes;this.percent=percent;}}
 	static final class Sib1TransportData {static final Sib1TransportData EMPTY=new Sib1TransportData(false,-1,new int[0],0,0,0,0);final boolean valid;final int transportBlockBits,iterations,transmissions,feedbackMask,parityMask;final int[] bits;Sib1TransportData(boolean valid,int transportBlockBits,int[] bits,int iterations){this(valid,transportBlockBits,bits,iterations,bits.length==0?0:1,0,0);}Sib1TransportData(boolean valid,int transportBlockBits,int[] bits,int iterations,int transmissions){this(valid,transportBlockBits,bits,iterations,transmissions,0,0);}Sib1TransportData(boolean valid,int transportBlockBits,int[] bits,int iterations,int transmissions,int feedbackMask,int parityMask){this.valid=valid;this.transportBlockBits=transportBlockBits;this.bits=bits;this.iterations=iterations;this.transmissions=transmissions;this.feedbackMask=feedbackMask;this.parityMask=parityMask;}}

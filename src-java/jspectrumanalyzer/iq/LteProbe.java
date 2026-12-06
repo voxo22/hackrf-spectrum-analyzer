@@ -41,8 +41,8 @@ final class LteProbe {
 							: "--";
 					int transportBits = c.sib1Transport.transportBlockBits;
 					System.out.println(String.format(Locale.US,
-							"%5d ms PCI %3d MIB %s %dRB %dp SSS %.1f CFI %s PDCCH %s DCI %s PDSCH %dRE EVM %.1f TB %db K %s CRC %s PLMN %s asn %s hint %s PBCH %s",
-							position, c.pci, c.mib.valid ? "OK" : "--", c.mib.bandwidthRb, c.mib.antennaPorts,
+							"%5d ms PCI %3d %s MIB %s %dRB %dp SSS %.1f CFI %s PDCCH %s DCI %s PDSCH %dRE EVM %.1f TB %db K %s CRC %s PLMN %s asn %s hint %s PBCH %s",
+							position, c.pci, c.tdd ? "TDD" : "FDD", c.mib.valid ? "OK" : "--", c.mib.bandwidthRb, c.mib.antennaPorts,
 							c.sssCorrelation * 100, c.sib1Cfi.valid ? Integer.toString(c.sib1Cfi.cfi) : "--",
 							c.sib1Pdcch.valid ? String.format(Locale.US, "EVM %.1f", c.sib1Pdcch.qpskEvm * 100) : "--",
 							dci, c.sib1Pdsch.resourceElements, c.sib1Pdsch.qpskEvm * 100,

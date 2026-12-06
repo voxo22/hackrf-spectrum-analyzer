@@ -170,25 +170,68 @@ final class BluetoothLePacket {
 			else if(type==0x01&&n>0)result.flags=flags(data[p]&0xff);
 			else if(type==0x0a&&n>0)result.txPower=data[p];
 			else if(type==0x02||type==0x03||type==0x14)for(int q=0;q+1<n;q+=2) {
-				int uuid=u16(data,p+q);serviceIds.add(Integer.valueOf(uuid));services.add(uuid16(uuid));}
+				int uuid=u16(data,p+q);serviceIds.add(Integer.valueOf(uuid));services.add(uuid16(uuid));
+				if(type==0x02||type==0x03)classify(result,trackerTypeForUuid(uuid),2);}
 			else if(type==0x04||type==0x05)for(int q=0;q+3<n;q+=4)
 				services.add(String.format(Locale.US,"%08X",u32(data,p+q)));
 			else if(type==0x06||type==0x07||type==0x15)for(int q=0;q+15<n;q+=16)
 				services.add(uuid128(data,p+q));
 			else if(type==0x16&&n>=2){int uuid=u16(data,p);serviceIds.add(Integer.valueOf(uuid));
-				services.add(uuid16(uuid)+" service data");}
+				services.add(uuid16(uuid)+" service data");classify(result,trackerTypeForUuid(uuid),2);
+				if(uuid==0xfeaa&&n>=3&&(data[p+2]&0xff)==0x40)classify(result,"Google Find My Device",3);
+				else if(uuid==0xfeaa&&n>=3&&(data[p+2]&0xff)==0x41)
+					classify(result,"Google Find My Device (unwanted tracking protection)",3);}
 			else if(type==0x19&&n>=2){int value=u16(data,p);result.appearance=appearance(value);
 				result.deviceType=appearanceType(value);}
 			else if(type==0x0d&&n>=3){int value=(data[p]&0xff)|((data[p+1]&0xff)<<8)|((data[p+2]&0xff)<<16);
 				result.classOfDevice=String.format(Locale.US,"0x%06X",value);
 				if("--".equals(result.deviceType))result.deviceType=classOfDeviceType(value);}
 			else if(type==0xff&&n>=2){int company=u16(data,p);result.company=company(company);
-				result.manufacturerData=String.format(Locale.US,"0x%04X %s",company,hex(data,p+2,n-2,20));}
+				result.manufacturerData=String.format(Locale.US,"0x%04X %s",company,hex(data,p+2,n-2,20));
+				if(company==0x004c)classify(result,appleAdvertisementType(data,p,n),
+					isAppleFindMy(data,p,n)?3:1);}
 			cursor=next;
 		}
 		result.services=join(new ArrayList<String>(services),", ");
-		if("--".equals(result.deviceType))result.deviceType=inferDeviceType(serviceIds);
+		if("--".equals(result.deviceType)){
+			String inferred=inferDeviceType(serviceIds);
+			result.deviceType=result.classificationPriority>=2||"--".equals(inferred)?result.classifiedType:inferred;
+		}
 		return result;
+	}
+
+	private static void classify(AdData result,String type,int priority) {
+		if(type!=null&&!"--".equals(type)&&priority>result.classificationPriority) {
+			result.classifiedType=type;result.classificationPriority=priority;
+		}
+	}
+
+	private static String trackerTypeForUuid(int uuid) {
+		switch(uuid) {
+		case 0xfeed:case 0xfd84:return "Tile tracker";
+		case 0xfe33:return "Chipolo tracker";
+		case 0xfd5a:return "Samsung SmartTag";
+		default:return "--";
+		}
+	}
+
+	private static boolean isAppleFindMy(byte[] data,int at,int size) {
+		return size>=29&&(data[at+2]&0xff)==0x12&&(data[at+3]&0xff)==0x19;
+	}
+
+	private static String appleAdvertisementType(byte[] data,int at,int size) {
+		if(size<3)return "--";
+		switch(data[at+2]&0xff) {
+		case 0x02:return "Apple iBeacon";
+		case 0x05:return "Apple AirDrop";
+		case 0x07:return "Apple AirPods / Beats";
+		case 0x09:return "Apple AirPlay target";
+		case 0x0c:return "Apple Handoff";
+		case 0x0f:return "Apple Nearby Action";
+		case 0x10:return "Apple Nearby Info";
+		case 0x12:return isAppleFindMy(data,at,size)?"Apple Find My":"--";
+		default:return "--";
+		}
 	}
 
 	private static String inferDeviceType(Set<Integer> services) {
@@ -323,6 +366,7 @@ final class BluetoothLePacket {
 			uuid==0x184e?"Audio Stream Control":uuid==0x184f?"Broadcast Audio Scan":
 			uuid==0x1850?"Published Audio Capabilities":uuid==0x1851?"Basic Audio Announcement":
 			uuid==0x1852?"Broadcast Audio Announcement":uuid==0xfeaa?"Eddystone":
+			uuid==0xfeed||uuid==0xfd84?"Tile":uuid==0xfe33?"Chipolo":uuid==0xfd5a?"Samsung SmartThings Find":
 			uuid==0xfd6f?"Exposure Notification":uuid==0xfef3||uuid==0xfcf1?"Google LLC assigned":"";
 		return String.format(Locale.US,"0x%04X",uuid)+(known.length()==0?"":" ("+known+")");}
 	private static String uuid128(byte[] d,int at){StringBuilder s=new StringBuilder();for(int n=15;n>=0;n--){s.append(String.format(Locale.US,"%02x",d[at+n]&0xff));if(n==12||n==10||n==8||n==6)s.append('-');}return s.toString();}
@@ -335,7 +379,7 @@ final class BluetoothLePacket {
 	private static long u32(byte[] d,int at){return(d[at]&0xffL)|((d[at+1]&0xffL)<<8)|((d[at+2]&0xffL)<<16)|((d[at+3]&0xffL)<<24);}
 	private static String join(List<String> values,String separator){StringBuilder out=new StringBuilder();for(String v:values){if(v==null||v.length()==0)continue;if(out.length()>0)out.append(separator);out.append(v);}return out.length()==0?"--":out.toString();}
 
-	private static final class AdData {String name="--",deviceType="--",classOfDevice="--",appearance="--",services="--",manufacturerData="--",company="--",flags="--";int txPower=Integer.MIN_VALUE;}
+	private static final class AdData {String name="--",deviceType="--",classifiedType="--",classOfDevice="--",appearance="--",services="--",manufacturerData="--",company="--",flags="--";int classificationPriority,txPower=Integer.MIN_VALUE;}
 	static final class ConnectionData {
 		static final ConnectionData EMPTY=new ConnectionData(-1L,-1,0L,0,0,0,0,0,0,0,false,"--");
 		final long accessAddress,channelMap;final int crcInit,windowSize,windowOffset,interval,latency,timeout,hop,sca;

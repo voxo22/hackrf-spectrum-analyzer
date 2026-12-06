@@ -29,6 +29,7 @@ public final class BluetoothSignalAnalyzerTest {
 		testPacketAcrossIqBlocks();
 		testNarrowbandActivityMode();
 		testAdvertisingDataParser();
+		testAdvertisementClassification();
 		testAppearanceParser();
 		testClassOfDeviceParser();
 		testAuxPointerParser();
@@ -244,7 +245,39 @@ public final class BluetoothSignalAnalyzerTest {
 				manufacturerOnlyPdu,2,manufacturerOnlyPayload.length);
 		BluetoothLePacket manufacturerOnly=BluetoothLePacket.parse(37,2_402_000_000L,manufacturerOnlyPdu,-31.5d,0d,98d,1L);
 		assertTrue("Apple, Inc.".equals(manufacturerOnly.manufacturer),"manufacturer-only company missing");
-		assertTrue("--".equals(manufacturerOnly.deviceType),"manufacturer name leaked into device type: "+manufacturerOnly.deviceType);
+		assertTrue("Apple iBeacon".equals(manufacturerOnly.deviceType),"Apple advertisement type missing: "+manufacturerOnly.deviceType);
+	}
+
+	private static void testAdvertisementClassification() {
+		byte[] findMy=new byte[31];findMy[0]=30;findMy[1]=(byte)0xff;findMy[2]=0x4c;findMy[3]=0;
+		findMy[4]=0x12;findMy[5]=0x19;
+		BluetoothLePacket apple=parseAdvertisement(findMy);
+		assertTrue("Apple Find My".equals(apple.deviceType),"Apple Find My frame was not classified: "+apple.deviceType);
+
+		BluetoothLePacket shortApple=parseAdvertisement(new byte[]{5,(byte)0xff,0x4c,0,0x12,0x19});
+		assertTrue("--".equals(shortApple.deviceType),"short Apple look-alike was classified as Find My: "+shortApple.deviceType);
+		BluetoothLePacket airPods=parseAdvertisement(new byte[]{4,(byte)0xff,0x4c,0,0x07});
+		assertTrue("Apple AirPods / Beats".equals(airPods.deviceType),"AirPods advertisement type missing: "+airPods.deviceType);
+
+		BluetoothLePacket google=parseAdvertisement(new byte[]{4,0x16,(byte)0xaa,(byte)0xfe,0x40});
+		assertTrue("Google Find My Device".equals(google.deviceType),"Google Find My frame was not classified: "+google.deviceType);
+		BluetoothLePacket googleProtection=parseAdvertisement(new byte[]{4,0x16,(byte)0xaa,(byte)0xfe,0x41});
+		assertTrue(googleProtection.deviceType.contains("unwanted tracking protection"),
+				"Google protection frame was not distinguished: "+googleProtection.deviceType);
+		BluetoothLePacket eddystone=parseAdvertisement(new byte[]{4,0x16,(byte)0xaa,(byte)0xfe,0x00});
+		assertTrue("Eddystone beacon".equals(eddystone.deviceType),"ordinary Eddystone frame was mislabeled: "+eddystone.deviceType);
+
+		assertTrue("Tile tracker".equals(parseAdvertisement(new byte[]{3,0x03,(byte)0xed,(byte)0xfe}).deviceType),"Tile UUID missing");
+		assertTrue("Chipolo tracker".equals(parseAdvertisement(new byte[]{3,0x03,0x33,(byte)0xfe}).deviceType),"Chipolo UUID missing");
+		assertTrue("Samsung SmartTag".equals(parseAdvertisement(new byte[]{3,0x16,0x5a,(byte)0xfd}).deviceType),"SmartTag UUID missing");
+	}
+
+	private static BluetoothLePacket parseAdvertisement(byte[] ad) {
+		byte[] payload=new byte[6+ad.length];for(int n=0;n<6;n++)payload[n]=(byte)(n+1);
+		System.arraycopy(ad,0,payload,6,ad.length);byte[] pdu=new byte[payload.length+2];pdu[0]=0;
+		pdu[1]=(byte)payload.length;System.arraycopy(payload,0,pdu,2,payload.length);
+		BluetoothLePacket packet=BluetoothLePacket.parse(37,2_402_000_000L,pdu,-30d,0d,100d,1L);
+		assertTrue(packet!=null,"classification test advertisement was rejected");return packet;
 	}
 
 	private static void testAppearanceParser() {

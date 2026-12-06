@@ -63,8 +63,9 @@ final class LteCellDetailsFrame extends JFrame {
 			setTabAvailability(false,false,false);
 			return;
 		}
-		status.setText("PCI "+pci+" - last CRC-verified MIB and System Information retained during this session");
+		status.setText("PCI "+pci+" - "+(c.tdd?"TDD":"FDD")+" - last CRC-verified MIB and System Information retained during this session");
 		add(system,"Physical Cell ID",Integer.toString(c.pci),"Radio-layer identity; it is not a globally unique BTS identifier.");
+		add(system,"Frame duplex",c.tdd?"TDD":"FDD","LTE frame structure detected from the PSS/SSS timing.");
 		add(system,"PSS / SSS quality",String.format(Locale.US,"%.1f %% / %.1f %%",c.correlation*100,c.sssCorrelation*100),"Synchronization quality for this PCI.");
 		add(system,"Frequency offset",String.format(Locale.US,"%+.0f Hz",c.cfoHz),"Estimated tuning error relative to this cell.");
 		add(system,"Channel bandwidth",c.mib.valid?bandwidth(c.mib.bandwidthRb):WAIT,"Bandwidth of the decoded LTE carrier.");
@@ -74,6 +75,7 @@ final class LteCellDetailsFrame extends JFrame {
 		add(system,"Tracking Area Code",c.sib1.valid?Integer.toString(c.sib1.trackingAreaCode):WAIT,"Area used for idle-mode mobility and paging.");
 		add(system,"E-UTRAN Cell ID",c.sib1.valid?Integer.toString(c.sib1.cellIdentity):WAIT,"Cell identity broadcast in SIB1.");
 		add(system,"LTE band",c.sib1.valid?Integer.toString(c.sib1.frequencyBand):WAIT,"Operating band advertised by SIB1.");
+		add(system,"TDD configuration",c.tdd?(c.sib1.valid&&c.sib1.tddConfigPresent?"UL/DL "+c.sib1.tddSubframeAssignment+", special subframe "+c.sib1.tddSpecialSubframePattern:WAIT):"Not applicable","TDD uplink/downlink and special-subframe assignments broadcast in SIB1.");
 		add(system,"Cell access",c.sib1.valid?(c.sib1.cellBarred?"Barred":"Available"):WAIT,"Whether ordinary UE access is permitted.");
 		add(system,"SI schedule",c.sib1.valid?String.join(" / ",c.sib1.schedules):WAIT,"When the remaining System Information blocks are transmitted.");
 		double recentLoad=loadSupplier.apply(pci);

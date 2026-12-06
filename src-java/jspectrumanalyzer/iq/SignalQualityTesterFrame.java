@@ -482,7 +482,7 @@ final class SignalQualityTesterFrame extends JFrame {
 		add(header, BorderLayout.NORTH);
 		add(plots, BorderLayout.CENTER);
 		add(footer, BorderLayout.SOUTH);
-		setSize(gpsMode ? 1050 : bluetoothMode ? 900 : dvbt2Mode || ism868Mode || tetraMode ? 1100 : 760,
+		setSize(gpsMode ? 1050 : bluetoothMode ? 900 : dvbt2Mode || ism868Mode || tetraMode ? 1100 : lteMode ? 840 : 760,
 				dvbt2Mode ? 650 : bluetoothMode ? 680 : gpsMode ? 665 : ism868Mode ? 560 : dabMode || wifiMode || lteMode ? 570 : nrMode || umtsMode ? 500 : tetraMode ? 520
 						: gsmMode || rdsMode ? 445 : 420);
 
@@ -2613,6 +2613,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	private static String lteDecodeBreadcrumb(LteSignalAnalyzer.Candidate c) {
 		StringBuilder out=new StringBuilder();
 		out.append("Selected PCI|").append(c.pci);
+		out.append("\nFrame duplex|").append(c.tdd?"TDD":"FDD");
 		out.append("\nLTE MIB|").append(c.mib.valid
 				? "CRC OK, "+c.mib.bandwidthRb+" RB, "+c.mib.antennaPorts+" ports, SFN "+c.mib.systemFrameNumber
 				: "waiting");
