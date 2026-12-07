@@ -30,6 +30,7 @@ final class GsmPagingStatsFrame extends JFrame {
 	private final DefaultTableModel summaryModel = readOnlyModel(
 			"Country", "Operator", "Home PLMN", "Relation", "Paging events");
 	private final JLabel status = new JLabel("Waiting for CRC-valid paging messages...");
+	private final PersistentTableLayout.Group tableLayouts = new PersistentTableLayout.Group();
 	private final Timer timer;
 	private long lastSequence = -1;
 
@@ -42,8 +43,8 @@ final class GsmPagingStatsFrame extends JFrame {
 		status.setBorder(new EmptyBorder(8, 10, 8, 10));
 
 		JTabbedPane tabs = new JTabbedPane();
-		tabs.addTab("OBSERVATIONS", tablePanel(eventModel));
-		tabs.addTab("COUNTRY / OPERATOR SUMMARY", tablePanel(summaryModel));
+		tabs.addTab("OBSERVATIONS", tablePanel(eventModel, "gsm.paging.observations.table."));
+		tabs.addTab("COUNTRY / OPERATOR SUMMARY", tablePanel(summaryModel, "gsm.paging.summary.table."));
 		add(SignalTesterClipboard.createDetailsHeader(getContentPane(), status), BorderLayout.NORTH);
 		add(tabs, BorderLayout.CENTER);
 		setSize(980, 480);
@@ -52,9 +53,9 @@ final class GsmPagingStatsFrame extends JFrame {
 		timer.start();
 	}
 
-	@Override public void dispose() { timer.stop(); super.dispose(); }
+	@Override public void dispose() { timer.stop(); tableLayouts.saveAndStop(); super.dispose(); }
 
-	private JPanel tablePanel(DefaultTableModel model) {
+	private JPanel tablePanel(DefaultTableModel model, String prefix) {
 		JTable table = new JTable(model);
 		table.setAutoCreateRowSorter(true);
 		table.setFillsViewportHeight(true);
@@ -62,6 +63,7 @@ final class GsmPagingStatsFrame extends JFrame {
 		table.setForeground(Color.WHITE);
 		table.setGridColor(new Color(0x3a3a3a));
 		table.setSelectionBackground(new Color(0x285577));
+		tableLayouts.install(table, prefix);
 		JScrollPane scroll = new JScrollPane(table);
 		scroll.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
 		JPanel panel = new JPanel(new BorderLayout());

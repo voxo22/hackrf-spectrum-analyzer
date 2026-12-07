@@ -30,9 +30,6 @@ import javax.swing.border.EmptyBorder;
 
 final class SignalQualityTesterFrame extends JFrame {
 	static final String GNSS_MODE = "GNSS L1";
-	/** Kept as an alias for callers compiled against the former mode name. */
-	static final String GPS_MODE = GNSS_MODE;
-	private static final String LEGACY_GPS_MODE = "GPS L1";
 	private static final int MAX_SAMPLES = 4096;
 	private static final int SPECTRUM_SIZE = 1024;
 	private static final int DAB_BANDWIDTH_HZ = 1_536_000;
@@ -92,10 +89,8 @@ final class SignalQualityTesterFrame extends JFrame {
 	private final TetraAnalyzerPanel tetraAnalyzerPanel;
 	private final TetraPid209BoardTablePanel tetraPid209BoardTablePanel;
 	private final Ism868SignalTablePanel ism868SignalTablePanel = new Ism868SignalTablePanel();
-	private volatile GnssL1System gnssSystem = GnssL1System.GPS;
 	private final GpsL1SatelliteTablePanel gpsSatelliteTablePanel = new GpsL1SatelliteTablePanel();
-	private final GnssL1OverviewPanel gnssL1OverviewPanel =
-			new GnssL1OverviewPanel(gpsSatelliteTablePanel, this::selectGnssSystem);
+	private final GnssL1OverviewPanel gnssL1OverviewPanel = new GnssL1OverviewPanel(gpsSatelliteTablePanel);
 	private final LteConstellationPanel lteConstellationPanel = new LteConstellationPanel();
 	private final JLabel titleLabel;
 	private final JLabel statsLabel = new JLabel("Waiting for IQ samples...");
@@ -133,11 +128,9 @@ final class SignalQualityTesterFrame extends JFrame {
 			TetraDecoderCore.Result.empty("Waiting for TETRA IQ samples");
 	private final Ism868SignalAnalyzer ism868Analyzer = new Ism868SignalAnalyzer();
 	private volatile GpsL1SignalAnalyzer.Result latestGpsResult;
-	private GpsL1Worker gpsWorker;
 	private volatile GalileoE1SignalAnalyzer.Result latestGalileoResult;
-	private GalileoE1Worker galileoWorker;
 	private volatile BeiDouB1cSignalAnalyzer.Result latestBeidouResult;
-	private BeiDouB1cWorker beidouWorker;
+	private GnssL1Controller gnssController;
 	private volatile Ism868SignalAnalyzer.Result latestIsm868Result;
 	private volatile boolean ism868AnalysisRunning;
 	private byte[] ism868History = new byte[0];
@@ -199,6 +192,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	private GsmPagingStatsFrame gsmPagingFrame;
 	private GsmBcchDetailsFrame gsmBcchFrame;
 	private LteCellDetailsFrame lteCellDetailsFrame;
+	private LtePagingStatsFrame ltePagingFrame;
 	private NrCellDetailsFrame nrCellDetailsFrame;
 	private UmtsCellDetailsFrame umtsCellDetailsFrame;
 	private UmtsPagingStatsFrame umtsPagingFrame;
@@ -265,7 +259,7 @@ final class SignalQualityTesterFrame extends JFrame {
 		tetraAnalyzerPanel = tetraMode ? new TetraAnalyzerPanel() : null;
 		tetraPid209BoardTablePanel = tetraMode ? new TetraPid209BoardTablePanel() : null;
 		ism868Mode = mode.startsWith("ISM 868");
-		gpsMode = mode.startsWith(GNSS_MODE) || mode.startsWith(LEGACY_GPS_MODE);
+		gpsMode = mode.startsWith(GNSS_MODE);
 		if (gpsMode) setTitle(GNSS_MODE + " signal analyzer");
 		if (gsmMode) {
 			latestGsmResult = GsmSignalAnalyzer.Result.empty("collecting GSM channel IQ");
@@ -347,7 +341,10 @@ final class SignalQualityTesterFrame extends JFrame {
 		} else if (lteMode) {
 			JButton detailsButton=new JButton("CELL DETAILS");
 			detailsButton.addActionListener(e -> openLteCellDetails());
+			JButton pagingButton=new JButton("PAGING / STATS");
+			pagingButton.addActionListener(e -> openLtePagingStats());
 			headerRight.add(detailsButton);
+			headerRight.add(pagingButton);
 		} else if (nrMode) {
 			JButton detailsButton = new JButton("CELL INFO");
 			detailsButton.addActionListener(e -> openNrCellDetails());
@@ -456,7 +453,8 @@ final class SignalQualityTesterFrame extends JFrame {
 			gpsParameterLabel.setBorder(BorderFactory.createCompoundBorder(
 					BorderFactory.createLineBorder(Color.DARK_GRAY), new EmptyBorder(5, 10, 5, 10)));
 			gpsParameterLabel.setPreferredSize(new Dimension(100, 190));
-			gpsParameterLabel.setToolTipText("The selected GNSS decoder runs independently. Altitude is WGS84 ellipsoidal height.");
+			gpsParameterLabel.setToolTipText(
+					"GNSS L1 automatically runs every constellation covered by the current IQ bandwidth.");
 			JPanel gpsColumn = new JPanel(new BorderLayout(0, 6));
 			gpsColumn.setBackground(PANEL_BG);
 			gpsColumn.add(gpsParameterLabel, BorderLayout.NORTH);
@@ -482,7 +480,7 @@ final class SignalQualityTesterFrame extends JFrame {
 		add(header, BorderLayout.NORTH);
 		add(plots, BorderLayout.CENTER);
 		add(footer, BorderLayout.SOUTH);
-		setSize(gpsMode ? 1050 : bluetoothMode ? 900 : dvbt2Mode || ism868Mode || tetraMode ? 1100 : lteMode ? 840 : 760,
+		setSize(gpsMode ? 1050 : bluetoothMode ? 900 : dvbt2Mode || ism868Mode || tetraMode ? 1100 : lteMode ? 900 : 760,
 				dvbt2Mode ? 650 : bluetoothMode ? 680 : gpsMode ? 665 : ism868Mode ? 560 : dabMode || wifiMode || lteMode ? 570 : nrMode || umtsMode ? 500 : tetraMode ? 520
 						: gsmMode || rdsMode ? 445 : 420);
 
@@ -495,9 +493,7 @@ final class SignalQualityTesterFrame extends JFrame {
 				if (tetraAnalyzerPanel != null) tetraAnalyzerPanel.close();
 				stopWifiWorker();
 				stopBluetoothWorker();
-				stopGpsWorker();
-				stopGalileoWorker();
-				stopBeidouWorker();
+				stopGnssController();
 				stopIsm868DynamicWorker();
 				if (gsmPagingFrame != null) gsmPagingFrame.dispose();
 				if (gsmBcchFrame != null) gsmBcchFrame.dispose();
@@ -514,7 +510,7 @@ final class SignalQualityTesterFrame extends JFrame {
 		});
 		if (wifiMode) startWifiWorker();
 		if (bluetoothMode) startBluetoothWorker();
-		if (gpsMode) startSelectedGnssWorker();
+		if (gpsMode) startGnssController();
 		if (ism868Mode&&ISM868_POLYPHASE_ENABLED) startIsm868DynamicWorker();
 	}
 
@@ -580,9 +576,15 @@ final class SignalQualityTesterFrame extends JFrame {
 					() -> lteCellTablePanel.selectedPci(),
 					pci -> lteCells.get(pci),
 					pci -> lteSystemInformation.get(pci),
-					pci -> ltePagingCounts.containsKey(pci)?ltePagingCounts.get(pci):0L,
+					() -> snapshot == null ? -1L : snapshot.centerFreqHz,
 					pci -> lteLoadPercent.containsKey(pci)?lteLoadPercent.get(pci):Double.NaN);
 		showAnalyzerChildWindow(lteCellDetailsFrame);
+	}
+
+	private void openLtePagingStats() {
+		if(ltePagingFrame==null||!ltePagingFrame.isDisplayable())
+			ltePagingFrame=new LtePagingStatsFrame(() -> lteCells.get(lteCellTablePanel.selectedPci()));
+		showAnalyzerChildWindow(ltePagingFrame);
 	}
 
 	private void openNrCellDetails() {
@@ -777,52 +779,23 @@ final class SignalQualityTesterFrame extends JFrame {
 		}
 	}
 
-	private void startGpsWorker() {
-		if (gpsWorker != null) return;
-		gpsWorker = new GpsL1Worker(result -> latestGpsResult = result);
+	private void startGnssController() {
+		if (gnssController != null) return;
+		gnssController = new GnssL1Controller(new GnssL1Controller.Results() {
+			@Override public void gps(GpsL1SignalAnalyzer.Result result) { latestGpsResult = result; }
+			@Override public void galileo(GalileoE1SignalAnalyzer.Result result) { latestGalileoResult = result; }
+			@Override public void beidou(BeiDouB1cSignalAnalyzer.Result result) { latestBeidouResult = result; }
+		});
+		gnssController.start();
 	}
 
-	private void startGalileoWorker() {
-		if (galileoWorker != null) return;
-		galileoWorker = new GalileoE1Worker(result -> latestGalileoResult = result);
-	}
-
-	private void startBeidouWorker() {
-		if (beidouWorker != null) return;
-		beidouWorker = new BeiDouB1cWorker(result -> latestBeidouResult = result);
-	}
-
-	private void stopGpsWorker() {
-		GpsL1Worker worker = gpsWorker; gpsWorker = null; if (worker != null) worker.close();
-	}
-
-	private void stopGalileoWorker() {
-		GalileoE1Worker worker = galileoWorker; galileoWorker = null; if (worker != null) worker.close();
-	}
-
-	private void stopBeidouWorker() {
-		BeiDouB1cWorker worker = beidouWorker; beidouWorker = null; if (worker != null) worker.close();
-	}
-
-	private void startSelectedGnssWorker() {
-		if (gnssSystem == GnssL1System.GPS) startGpsWorker();
-		else if (gnssSystem == GnssL1System.GALILEO) startGalileoWorker();
-		else startBeidouWorker();
-	}
-
-	private synchronized void selectGnssSystem(GnssL1System selected) {
-		if (!gpsMode || selected == null || selected == gnssSystem) return;
-		stopGpsWorker(); stopGalileoWorker(); stopBeidouWorker(); gnssSystem = selected;
-		latestGpsResult = GpsL1SignalAnalyzer.Result.empty(0L, 0, "Waiting for GPS L1 IQ samples");
-		latestGalileoResult = GalileoE1SignalAnalyzer.Result.empty(0L, 0, "Waiting for Galileo E1 IQ samples");
-		latestBeidouResult = BeiDouB1cSignalAnalyzer.Result.empty(0L, 0, "Waiting for BeiDou B1C IQ samples");
-		startSelectedGnssWorker();
+	private void stopGnssController() {
+		GnssL1Controller controller = gnssController; gnssController = null;
+		if (controller != null) controller.close();
 	}
 
 	void signalStreamDiscontinuity() {
-		GpsL1Worker worker = gpsWorker; if (worker != null) worker.discontinuity();
-		GalileoE1Worker galileo = galileoWorker; if (galileo != null) galileo.discontinuity();
-		BeiDouB1cWorker beidou = beidouWorker; if (beidou != null) beidou.discontinuity();
+		GnssL1Controller controller = gnssController; if (controller != null) controller.discontinuity();
 		if (tetraMode) {
 			tetraDecoder.reset();
 			tetraAnalyzerPanel.clear();
@@ -830,22 +803,14 @@ final class SignalQualityTesterFrame extends JFrame {
 		}
 	}
 
-	private void offerGpsAnalysis(long centerFreqHz, int sampleRateHz, byte[] iqData, int length) {
-		GpsL1Worker worker = gpsWorker; if (worker != null) worker.offer(centerFreqHz, sampleRateHz, iqData, length);
+	private void offerGnssAnalysis(long centerFreqHz, int sampleRateHz, byte[] iqData, int length) {
+		GnssL1Controller controller = gnssController;
+		if (controller != null) controller.offer(centerFreqHz, sampleRateHz, iqData, length);
 	}
 
-	private void offerGalileoAnalysis(long centerFreqHz, int sampleRateHz, byte[] iqData, int length) {
-		GalileoE1Worker worker = galileoWorker; if (worker != null) worker.offer(centerFreqHz, sampleRateHz, iqData, length);
-	}
-
-	private void offerBeidouAnalysis(long centerFreqHz, int sampleRateHz, byte[] iqData, int length) {
-		BeiDouB1cWorker worker = beidouWorker; if (worker != null) worker.offer(centerFreqHz, sampleRateHz, iqData, length);
-	}
-
-	private void offerSelectedGnssAnalysis(long centerFreqHz, int sampleRateHz, byte[] iqData, int length) {
-		if (gnssSystem == GnssL1System.GPS) offerGpsAnalysis(centerFreqHz, sampleRateHz, iqData, length);
-		else if (gnssSystem == GnssL1System.GALILEO) offerGalileoAnalysis(centerFreqHz, sampleRateHz, iqData, length);
-		else offerBeidouAnalysis(centerFreqHz, sampleRateHz, iqData, length);
+	private long gnssOverflowCount(GnssL1System system) {
+		GnssL1Controller controller = gnssController;
+		return controller == null ? 0L : controller.overflowCount(system);
 	}
 
 	private void offerWifiAnalysis(long centerFreqHz, int sampleRateHz, byte[] iqData, int length) {
@@ -909,7 +874,7 @@ final class SignalQualityTesterFrame extends JFrame {
 		}
 		if (wifiMode) offerWifiAnalysis(centerFreqHz, sampleRateHz, iqData, evenLength);
 		if (bluetoothMode) offerBluetoothAnalysis(centerFreqHz, sampleRateHz, iqData, evenLength);
-		if (gpsMode) offerSelectedGnssAnalysis(centerFreqHz, sampleRateHz, iqData, evenLength);
+		if (gpsMode) offerGnssAnalysis(centerFreqHz, sampleRateHz, iqData, evenLength);
 		if (tetraMode) {
 			long captureMillis = System.currentTimeMillis();
 			LongSupplier supplier = captureTimeMillisSupplier;
@@ -1267,9 +1232,8 @@ final class SignalQualityTesterFrame extends JFrame {
 	private synchronized void scheduleLteAnalysis(byte[] iqData, int length, int sampleRateHz) {
 		int minimumBytes=Math.max(2,sampleRateHz/40); // 12.5 ms of stereo 8-bit IQ
 		if (lteAnalysisRunning || length < minimumBytes) return;
-		/* 50 ms contains the complete 40 ms PBCH scrambling cycle plus enough
-		 * margin to find the next frame boundary, without delaying live refresh. */
-		int wanted=Math.min(length & ~1, Math.max(65_536, sampleRateHz/10));
+		int targetBytes=sampleRateHz/10;
+		int wanted=Math.min(length & ~1, Math.max(65_536,targetBytes));
 		final byte[] capture=new byte[wanted];
 		System.arraycopy(iqData,(length-wanted)&~1,capture,0,wanted);
 		lteAnalysisRunning=true;
@@ -2073,9 +2037,8 @@ final class SignalQualityTesterFrame extends JFrame {
 					"Waiting for Wi-Fi IQ samples..."));
 			if (bluetoothMode) bluetoothParameterLabel.setText(parameterTable("BLUETOOTH / BLE", "",
 					"Waiting for Bluetooth-band IQ samples..."));
-			if (gpsMode) gpsParameterLabel.setText(parameterTable(gnssSystem == GnssL1System.GPS
-					? "GPS L1 C/A POSITION" : gnssSystem == GnssL1System.GALILEO
-							? "GALILEO E1 POSITION" : "BEIDOU B1C", "",
+			if (gpsMode) gpsParameterLabel.setText(parameterTable(
+					"GNSS L1/E1 MULTI-CONSTELLATION POSITION", "",
 					"Waiting for GNSS L1 IQ samples..."));
 			if (ism868Mode) detailLabel.setText("Waiting for an IQ window that overlaps 863-870 MHz");
 			if (tetraMode) detailLabel.setText("Waiting for one centered 25 kHz TETRA downlink channel");
@@ -2191,12 +2154,13 @@ final class SignalQualityTesterFrame extends JFrame {
 				lteCells.put(candidate.pci,candidate);
 			}
 			lteCellTablePanel.updateCells(lteCells.values());
-			detailLabel.setText(String.format(Locale.US,"%s   PSS %.1f%%   detected cells %d",
-					lte.state,lte.correlation*100d,lteCells.size()));
+			long pipelineMicros=lte.resampleMicros+lte.synchronizationMicros+lte.decodeMicros;
+			detailLabel.setText(String.format(Locale.US,"%s   PSS %.1f%%   detected cells %d   %s %.0f ms",
+					lte.state,lte.correlation*100d,lteCells.size(),lte.pipelineStage,pipelineMicros/1000d));
 			LteSignalAnalyzer.Candidate selectedLte=lteCells.get(lteCellTablePanel.selectedPci());
 			String details=String.format(Locale.US,
-					"Acquisition|%s\nDetected cells|%d\nCurrent PSS / SSS|%.1f %% / %.1f %%\nIQ orientation|%s\nChannel center|%.6f MHz\nIQ sample rate|%.3f MS/s",
-					lte.state,lteCells.size(),lte.correlation*100d,lte.sssCorrelation*100d,
+					"Acquisition|%s\nPipeline stage|%s (%d retained cells)\nPipeline R / S / D|%.1f / %.1f / %.1f ms\nDetected cells|%d\nCurrent PSS / SSS|%.1f %% / %.1f %%\nIQ orientation|%s\nChannel center|%.6f MHz\nIQ sample rate|%.3f MS/s",
+					lte.state,lte.pipelineStage,lte.trackedCells,lte.resampleMicros/1000d,lte.synchronizationMicros/1000d,lte.decodeMicros/1000d,lteCells.size(),lte.correlation*100d,lte.sssCorrelation*100d,
 					lte.iqOrientation>0?"normal":"conjugated",active.centerFreqHz/1e6,active.sampleRateHz/1e6);
 			if(selectedLte!=null)details+="\n"+lteDecodeBreadcrumb(selectedLte);
 			lteParameterLabel.setText(parameterTable("LTE CELL ACQUISITION / SESSION STATUS",details,lte.state));
@@ -2286,37 +2250,23 @@ final class SignalQualityTesterFrame extends JFrame {
 					umts.iqOrientation > 0 ? "normal" : "conjugated");
 			umtsParameterLabel.setText(parameterTable("UMTS/WCDMA DOWNLINK ACQUISITION", details, umts.state));
 		} else if (gpsMode) {
-			if (gnssSystem == GnssL1System.GPS) {
 				GpsL1SignalAnalyzer.Result gps = latestGpsResult;
 				if (gps == null) gps = GpsL1SignalAnalyzer.Result.empty(active.centerFreqHz, active.sampleRateHz,
 						"Waiting for GPS L1 acquisition");
-				String details = gpsParameterDetails(gps, active.centerFreqHz, active.sampleRateHz,
-						gpsWorker == null ? 0L : gpsWorker.overflowCount());
-				gpsParameterLabel.setText(parameterTable("GPS L1 C/A POSITION", details, gps.state));
-				detailLabel.setText(String.format(Locale.US, "%s   acquired/tracked %d/%d",
-						gps.state, gps.acquiredCount, gps.trackedCount));
-			} else if (gnssSystem == GnssL1System.GALILEO) {
+				gps = GnssL1Positioning.combine(gps, latestGalileoResult);
+				long resets = gnssOverflowCount(GnssL1System.GPS) + gnssOverflowCount(GnssL1System.GALILEO)
+						+ gnssOverflowCount(GnssL1System.BEIDOU);
+				String details = gpsParameterDetails(gps, active.centerFreqHz, active.sampleRateHz, resets)
+						.replace("GPS locked / used", "GPS locked / GNSS used");
+				gpsParameterLabel.setText(parameterTable("GNSS L1/E1 MULTI-CONSTELLATION POSITION", details, gps.state));
 				GalileoE1SignalAnalyzer.Result galileo = latestGalileoResult;
-				if (galileo == null) galileo = GalileoE1SignalAnalyzer.Result.empty(active.centerFreqHz,
-						active.sampleRateHz, "Waiting for Galileo E1 acquisition");
-				GpsL1PositionSolver.Solution position = GalileoE1Positioning.solve(galileo.observations);
-				String details = galileoParameterDetails(galileo, position, active.centerFreqHz,
-						active.sampleRateHz, galileoWorker == null ? 0L : galileoWorker.overflowCount());
-				gpsParameterLabel.setText(parameterTable("GALILEO E1 POSITION", details,
-						galileo.state + " | " + position.state));
-				detailLabel.setText(String.format(Locale.US, "%s   acquired/tracked/I-NAV/eph %d/%d/%d/%d",
-						position.state, galileo.acquiredCount, galileo.trackedCount,
-						galileo.decodedCount, galileo.ephemerisCount));
-			} else {
 				BeiDouB1cSignalAnalyzer.Result beidou = latestBeidouResult;
-				if (beidou == null) beidou = BeiDouB1cSignalAnalyzer.Result.empty(active.centerFreqHz,
-						active.sampleRateHz, "Waiting for BeiDou B1C acquisition");
-				String details = beidouParameterDetails(beidou, active.centerFreqHz, active.sampleRateHz,
-						beidouWorker == null ? 0L : beidouWorker.overflowCount());
-				gpsParameterLabel.setText(parameterTable("BEIDOU B1C / B-CNAV1", details, beidou.state));
-				detailLabel.setText(String.format(Locale.US, "%s   acquired/tracked/SF1 %d/%d/%d",
-						beidou.state, beidou.acquiredCount, beidou.trackedCount, beidou.decodedCount));
-			}
+				detailLabel.setText(String.format(Locale.US,
+						"%s   GPS %d/%d | Galileo %d/%d | BeiDou %d/%d acquired/tracked",
+						gps.state, latestGpsResult == null ? 0 : latestGpsResult.acquiredCount,
+						latestGpsResult == null ? 0 : latestGpsResult.trackedCount,
+						galileo == null ? 0 : galileo.acquiredCount, galileo == null ? 0 : galileo.trackedCount,
+						beidou == null ? 0 : beidou.acquiredCount, beidou == null ? 0 : beidou.trackedCount));
 		} else if (bluetoothMode) {
 			BluetoothSignalAnalyzer.Result bluetooth = latestBluetoothResult;
 			if (bluetooth == null) bluetooth = BluetoothSignalAnalyzer.Result.empty("Waiting for Bluetooth analysis");
@@ -2645,7 +2595,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	}
 
 	private static String dciSummary(LteSignalAnalyzer.DciData dci) {
-		if(dci==null||!dci.format1A)return "waiting";
+		if(dci==null||!dci.isSystemAllocation())return "waiting";
 		return "CRC OK, L"+dci.aggregation+"/CCE"+dci.firstCce
 				+", RB "+dci.rbStart+"+"+dci.rbLength
 				+", MCS "+dci.mcs+", RV "+dci.rv+", N1A "+dci.nPrb1a;

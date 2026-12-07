@@ -31,6 +31,7 @@ final class UmtsCellTablePanel extends JPanel {
 	};
 	private final JTable table = new JTable(model);
 	private final JLabel status = new JLabel("Waiting for UMTS cells...");
+	private final PersistentTableLayout tableLayout;
 
 	UmtsCellTablePanel() {
 		super(new BorderLayout());
@@ -70,11 +71,14 @@ final class UmtsCellTablePanel extends JPanel {
 		scroll.setPreferredSize(new Dimension(700, 155));
 		add(scroll, BorderLayout.CENTER);
 		add(status, BorderLayout.SOUTH);
+		tableLayout = new PersistentTableLayout(table, COLUMNS.length, PersistentTableLayout.DEFAULT_SETTINGS_FILE,
+				"umts.cells.table.", () -> { });
 	}
+	@Override public void addNotify() { super.addNotify(); tableLayout.installAndRestore(); }
+	@Override public void removeNotify() { tableLayout.saveAndStop(); super.removeNotify(); }
 
 	void updateCells(Collection<UmtsSignalAnalyzer.Candidate> values, long centerFrequencyHz, int currentPsc) {
 		int selected = selectedPsc();
-		if (table.getRowSorter() != null) table.getRowSorter().setSortKeys(Collections.emptyList());
 		List<UmtsSignalAnalyzer.Candidate> cells = values == null
 				? new ArrayList<UmtsSignalAnalyzer.Candidate>()
 				: new ArrayList<UmtsSignalAnalyzer.Candidate>(values);

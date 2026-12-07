@@ -33,6 +33,7 @@ final class GsmBcchDetailsFrame extends JFrame {
 	private final DefaultTableModel timeslots = model("Slot", "Role", "Non-dummy", "Dummy", "Unknown", "Observed occupancy");
 	private final JLabel timeslotTotal = new JLabel("Waiting for classified bursts");
 	private final JLabel status = new JLabel("Waiting for CRC-valid System Information...");
+	private final PersistentTableLayout.Group tableLayouts = new PersistentTableLayout.Group();
 	private final Timer timer;
 
 	GsmBcchDetailsFrame(Supplier<GsmSignalAnalyzer.Result> resultSupplier,
@@ -44,17 +45,17 @@ final class GsmBcchDetailsFrame extends JFrame {
 		status.setForeground(Color.WHITE);
 		getContentPane().setBackground(Color.BLACK);
 		JTabbedPane tabs = new JTabbedPane();
-		tabs.addTab("SERVING CELL", panel(serving));
-		tabs.addTab("NEIGHBOUR CELLS", panel(neighbours));
-		tabs.addTab("TIMESLOT LOAD", panel(timeslots, timeslotTotal));
-		tabs.addTab("SYSTEM INFORMATION", panel(messages));
+		tabs.addTab("SERVING CELL", panel(serving, "gsm.details.serving.table."));
+		tabs.addTab("NEIGHBOUR CELLS", panel(neighbours, "gsm.details.neighbours.table."));
+		tabs.addTab("TIMESLOT LOAD", panel(timeslots, timeslotTotal, "gsm.details.timeslots.table."));
+		tabs.addTab("SYSTEM INFORMATION", panel(messages, "gsm.details.messages.table."));
 		add(SignalTesterClipboard.createDetailsHeader(getContentPane(), status), BorderLayout.NORTH);
 		add(tabs, BorderLayout.CENTER);
 		setSize(820, 480); setMinimumSize(new Dimension(680, 350));
 		timer = new Timer(500, e -> refresh()); timer.start();
 	}
 
-	@Override public void dispose() { timer.stop(); super.dispose(); }
+	@Override public void dispose() { timer.stop(); tableLayouts.saveAndStop(); super.dispose(); }
 
 	private void refresh() {
 		GsmSignalAnalyzer.Result r = resultSupplier.get();
@@ -216,12 +217,13 @@ final class GsmBcchDetailsFrame extends JFrame {
 	private static String formatFrequency(long hz) { return hz < 0 ? "--" : String.format(Locale.US, "%.3f MHz", hz/1e6); }
 	private static void add(DefaultTableModel m,String a,String b) { m.addRow(new Object[]{a,b}); }
 	private static DefaultTableModel model(String... columns) { return new DefaultTableModel(columns,0) { @Override public boolean isCellEditable(int r,int c){return false;} }; }
-	private static JPanel panel(DefaultTableModel model) {
-		return panel(model, null);
+	private JPanel panel(DefaultTableModel model, String prefix) {
+		return panel(model, null, prefix);
 	}
-	private static JPanel panel(DefaultTableModel model, JLabel footer) {
+	private JPanel panel(DefaultTableModel model, JLabel footer, String prefix) {
 		JTable table=new JTable(model); table.setAutoCreateRowSorter(true); table.setFillsViewportHeight(true);
 		table.setBackground(new Color(0x161616)); table.setForeground(Color.WHITE); table.setGridColor(new Color(0x3a3a3a));
+		tableLayouts.install(table, prefix);
 		JScrollPane scroll=new JScrollPane(table); scroll.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
 		JPanel panel=new JPanel(new BorderLayout()); panel.setBackground(Color.BLACK); panel.setBorder(new EmptyBorder(8,8,8,8)); panel.add(scroll);
 		if (footer != null) {

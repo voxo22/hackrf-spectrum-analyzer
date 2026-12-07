@@ -24,6 +24,15 @@ import javax.swing.table.TableColumn;
 /** Persists a table's view-column order, widths, and model-column sort keys in the shared INI file. */
 final class PersistentTableLayout {
 	static final File DEFAULT_SETTINGS_FILE=new File("hackrf-iq-analyzer.ini");
+	static final class Group {
+		private final List<PersistentTableLayout> layouts=new ArrayList<PersistentTableLayout>();
+		void install(JTable table,String prefix){
+			PersistentTableLayout layout=new PersistentTableLayout(table,table.getColumnCount(),
+					DEFAULT_SETTINGS_FILE,prefix,()->{ });
+			layout.installAndRestore();layouts.add(layout);
+		}
+		void saveAndStop(){for(PersistentTableLayout layout:layouts)layout.saveAndStop();}
+	}
 	private final JTable table;private final int columnCount;private final File settingsFile;
 	private final String prefix;private final Runnable defaultSort;private final Timer saveTimer;
 	private boolean installed,restoring;

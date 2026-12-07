@@ -24,11 +24,19 @@ final class IQSubchannelExtractor {
 		private double oscillatorCos=1d,oscillatorSin;
 
 		Stream(int inputRateHz,double offsetHz,int occupiedBandwidthHz,int requestedOutputRateHz){
+			this(inputRateHz,offsetHz,occupiedBandwidthHz,requestedOutputRateHz,.72d,.94d);
+		}
+
+		/** A wide-band variant used when useful energy intentionally reaches close
+		 * to the output Nyquist edge, as Galileo E1 does at 4.096 MS/s. */
+		Stream(int inputRateHz,double offsetHz,int occupiedBandwidthHz,int requestedOutputRateHz,
+				double maximumPassbandFraction,double stopbandFraction){
 			if(inputRateHz<=0)throw new IllegalArgumentException("input sample rate must be positive");
 			this.inputRateHz=inputRateHz;
 			int outputTarget=Math.max(1,Math.min(inputRateHz,requestedOutputRateHz));
 			decimation=Math.max(1,inputRateHz/outputTarget);outputRateHz=inputRateHz/(double)decimation;
-			taps=decimation==1?new double[]{1d}:designFilter(inputRateHz,outputRateHz,occupiedBandwidthHz);
+			taps=decimation==1?new double[]{1d}:designFilter(inputRateHz,outputRateHz,occupiedBandwidthHz,
+					maximumPassbandFraction,stopbandFraction);
 			historyI=new double[taps.length];historyQ=new double[taps.length];
 			decimationPhase=decimation-1;
 			double angle=-2d*Math.PI*offsetHz/inputRateHz;
@@ -84,7 +92,7 @@ final class IQSubchannelExtractor {
 		 * bandwidth.  Mixing is still required, but another very sharp FIR would
 		 * add a long transient without providing anti-alias protection. */
 		double[] taps = decimation == 1 ? new double[] { 1d }
-				: designFilter(inputRateHz, outputRateHz, occupiedBandwidthHz);
+				: designFilter(inputRateHz, outputRateHz, occupiedBandwidthHz,.72d,.94d);
 		int tailSamples = taps.length / 2;
 		int maximumOutputSamples = (inputSamples + tailSamples + decimation - 1) / decimation + 1;
 		float[] output = new float[maximumOutputSamples * 2];
@@ -146,10 +154,12 @@ final class IQSubchannelExtractor {
 	}
 
 	private static double[] designFilter(int inputRateHz, double outputRateHz,
-			int occupiedBandwidthHz) {
+			int occupiedBandwidthHz,double maximumPassbandFraction,double stopbandFraction) {
 		double nyquist = outputRateHz / 2d;
-		double passEdge = Math.min(Math.max(1d, occupiedBandwidthHz / 2d), nyquist * .72d);
-		double stopEdge = nyquist * .94d;
+		double passFraction=Math.max(.50d,Math.min(.98d,maximumPassbandFraction));
+		double stopFraction=Math.max(passFraction+.005d,Math.min(.995d,stopbandFraction));
+		double passEdge = Math.min(Math.max(1d, occupiedBandwidthHz / 2d), nyquist * passFraction);
+		double stopEdge = nyquist * stopFraction;
 		if (stopEdge <= passEdge) passEdge = stopEdge * .75d;
 		double transitionHz = Math.max(1d, stopEdge - passEdge);
 		double transitionRadians = 2d * Math.PI * transitionHz / inputRateHz;

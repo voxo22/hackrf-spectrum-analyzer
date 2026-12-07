@@ -31,6 +31,7 @@ final class UmtsCellDetailsFrame extends JFrame {
 	private final DefaultTableModel paging = model("Statistic", "Value", "Meaning");
 	private final DefaultTableModel load = model("Statistic", "Value", "Meaning");
 	private final JLabel status = new JLabel("Select a UMTS cell in the main window.");
+	private final PersistentTableLayout.Group tableLayouts = new PersistentTableLayout.Group();
 	private final Timer timer;
 
 	UmtsCellDetailsFrame(java.util.function.IntSupplier pscSupplier,
@@ -47,11 +48,11 @@ final class UmtsCellDetailsFrame extends JFrame {
 		status.setOpaque(true);
 		status.setBackground(Color.BLACK);
 		JTabbedPane tabs = new JTabbedPane();
-		tabs.addTab("SYSTEM", panel(system));
-		tabs.addTab("RADIO", panel(radio));
-		tabs.addTab("MIB / SIB", panel(information));
-		tabs.addTab("PAGING", panel(paging));
-		tabs.addTab("AIR LOAD", panel(load));
+		tabs.addTab("SYSTEM", panel(system, "umts.details.system.table."));
+		tabs.addTab("RADIO", panel(radio, "umts.details.radio.table."));
+		tabs.addTab("MIB / SIB", panel(information, "umts.details.information.table."));
+		tabs.addTab("PAGING", panel(paging, "umts.details.paging.table."));
+		tabs.addTab("AIR LOAD", panel(load, "umts.details.load.table."));
 		add(SignalTesterClipboard.createDetailsHeader(getContentPane(), status), BorderLayout.NORTH);
 		add(tabs, BorderLayout.CENTER);
 		setSize(850, 500);
@@ -61,7 +62,7 @@ final class UmtsCellDetailsFrame extends JFrame {
 		refresh();
 	}
 
-	@Override public void dispose() { timer.stop(); super.dispose(); }
+	@Override public void dispose() { timer.stop(); tableLayouts.saveAndStop(); super.dispose(); }
 
 	private void refresh() {
 		int psc = pscSupplier.getAsInt();
@@ -200,7 +201,7 @@ final class UmtsCellDetailsFrame extends JFrame {
 				"Not BTS CPU/backhaul load, user count, uplink load or guaranteed throughput.");
 	}
 
-	private static JPanel panel(DefaultTableModel model) {
+	private JPanel panel(DefaultTableModel model, String prefix) {
 		JTable table = new JTable(model);
 		table.setFillsViewportHeight(true);
 		table.setAutoCreateRowSorter(true);
@@ -210,6 +211,7 @@ final class UmtsCellDetailsFrame extends JFrame {
 		table.getColumnModel().getColumn(0).setPreferredWidth(190);
 		table.getColumnModel().getColumn(1).setPreferredWidth(210);
 		table.getColumnModel().getColumn(2).setPreferredWidth(390);
+		tableLayouts.install(table, prefix);
 		JScrollPane scroll = new JScrollPane(table);
 		scroll.getViewport().setBackground(Color.BLACK);
 		scroll.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));

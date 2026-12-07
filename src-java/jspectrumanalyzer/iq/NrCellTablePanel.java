@@ -33,6 +33,7 @@ final class NrCellTablePanel extends JPanel {
 	};
 	private final JTable table = new JTable(model);
 	private final JLabel status = new JLabel("Waiting for 5G NR cells...");
+	private final PersistentTableLayout tableLayout;
 
 	NrCellTablePanel() {
 		super(new BorderLayout());
@@ -78,7 +79,11 @@ final class NrCellTablePanel extends JPanel {
 		scroll.setPreferredSize(new Dimension(700, 155));
 		add(scroll, BorderLayout.CENTER);
 		add(status, BorderLayout.SOUTH);
+		tableLayout = new PersistentTableLayout(table, COLUMNS.length, PersistentTableLayout.DEFAULT_SETTINGS_FILE,
+				"nr.cells.table.", () -> { });
 	}
+	@Override public void addNotify() { super.addNotify(); tableLayout.installAndRestore(); }
+	@Override public void removeNotify() { tableLayout.saveAndStop(); super.removeNotify(); }
 
 	void updateCells(Collection<NrSignalAnalyzer.Result> values, long centerFrequencyHz) {
 		int selected = selectedPci();

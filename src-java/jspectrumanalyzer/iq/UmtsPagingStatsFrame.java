@@ -31,6 +31,7 @@ final class UmtsPagingStatsFrame extends JFrame {
 	private final DefaultTableModel summaryModel = model(
 			"Domain", "Cause", "Country", "Operator", "Home PLMN", "Relation", "Paging events");
 	private final JLabel status = new JLabel("Waiting for CRC-valid UMTS paging messages...");
+	private final PersistentTableLayout.Group tableLayouts = new PersistentTableLayout.Group();
 	private final Timer timer;
 	private long lastSequence = -1;
 	private int lastPsc = -1;
@@ -43,8 +44,8 @@ final class UmtsPagingStatsFrame extends JFrame {
 		status.setForeground(Color.WHITE);
 		status.setBorder(new EmptyBorder(8, 10, 8, 10));
 		JTabbedPane tabs = new JTabbedPane();
-		tabs.addTab("OBSERVATIONS", tablePanel(eventModel));
-		tabs.addTab("COUNTRY / OPERATOR SUMMARY", tablePanel(summaryModel));
+		tabs.addTab("OBSERVATIONS", tablePanel(eventModel, "umts.paging.observations.table."));
+		tabs.addTab("COUNTRY / OPERATOR SUMMARY", tablePanel(summaryModel, "umts.paging.summary.table."));
 		add(SignalTesterClipboard.createDetailsHeader(getContentPane(), status), BorderLayout.NORTH);
 		add(tabs, BorderLayout.CENTER);
 		setSize(1080, 480);
@@ -54,9 +55,9 @@ final class UmtsPagingStatsFrame extends JFrame {
 		refresh();
 	}
 
-	@Override public void dispose() { timer.stop(); super.dispose(); }
+	@Override public void dispose() { timer.stop(); tableLayouts.saveAndStop(); super.dispose(); }
 
-	private static JPanel tablePanel(DefaultTableModel data) {
+	private JPanel tablePanel(DefaultTableModel data, String prefix) {
 		JTable table = new JTable(data);
 		table.setAutoCreateRowSorter(true);
 		table.setFillsViewportHeight(true);
@@ -64,6 +65,7 @@ final class UmtsPagingStatsFrame extends JFrame {
 		table.setForeground(Color.WHITE);
 		table.setGridColor(new Color(0x3a3a3a));
 		table.setSelectionBackground(new Color(0x285577));
+		tableLayouts.install(table, prefix);
 		JScrollPane scroll = new JScrollPane(table);
 		scroll.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
 		JPanel panel = new JPanel(new BorderLayout());

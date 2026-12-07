@@ -20,29 +20,33 @@ final class LteProbe {
 					Math.max(65_536L, (long) rate * windowMillis / 1000L));
 			byte[] iq = new byte[windowSamples * 2];
 			LteSignalAnalyzer analyzer = new LteSignalAnalyzer();
-			for (int position = 0; position < Math.min(maxMillis, replay.getDurationMillis()); position += stepMillis) {
-				replay.seekMillis(position);
+			for (int position = 0; position < maxMillis; position += stepMillis) {
+				replay.seekMillis(position % Math.max(1L,replay.getDurationMillis()));
 				replay.readLoopedSigned(iq);
 				if (carrierOffsetHz != 0d) {
 					frequencyShift(iq, rate, carrierOffsetHz);
 				}
 				LteSignalAnalyzer.Result result = analyzer.analyze(iq, iq.length, rate);
+				System.out.println(String.format(Locale.US,
+						"%5d ms pipeline %s retained %d timing R %.1f / S %.1f / D %.1f ms",
+						position,result.pipelineStage,result.trackedCells,result.resampleMicros/1000d,
+						result.synchronizationMicros/1000d,result.decodeMicros/1000d));
 				boolean printed = false;
 				for (LteSignalAnalyzer.Candidate c : result.candidates) {
 					if (c.pci < 0) {
 						continue;
 					}
 					printed = true;
-					String dci = c.sib1Pdcch.systemDci.format1A
-							? ("L" + c.sib1Pdcch.systemDci.aggregation + "/CCE" + c.sib1Pdcch.systemDci.firstCce
+					String dci = c.sib1Pdcch.systemDci.isSystemAllocation()
+							? ((c.sib1Pdcch.systemDci.format1C ? "1C/" : "1A/") + "L" + c.sib1Pdcch.systemDci.aggregation + "/CCE" + c.sib1Pdcch.systemDci.firstCce
 									+ "/RB" + c.sib1Pdcch.systemDci.rbStart + "+" + c.sib1Pdcch.systemDci.rbLength
 									+ "/MCS" + c.sib1Pdcch.systemDci.mcs + "/RV" + c.sib1Pdcch.systemDci.rv
 									+ "/N1A" + c.sib1Pdcch.systemDci.nPrb1a)
 							: "--";
 					int transportBits = c.sib1Transport.transportBlockBits;
 					System.out.println(String.format(Locale.US,
-							"%5d ms PCI %3d %s MIB %s %dRB %dp SSS %.1f CFI %s PDCCH %s DCI %s PDSCH %dRE EVM %.1f TB %db K %s CRC %s PLMN %s asn %s hint %s PBCH %s",
-							position, c.pci, c.tdd ? "TDD" : "FDD", c.mib.valid ? "OK" : "--", c.mib.bandwidthRb, c.mib.antennaPorts,
+							"%5d ms PCI %3d %s MIB %s SFN %d %dRB %dp SSS %.1f CFI %s PDCCH %s DCI %s PDSCH %dRE EVM %.1f TB %db K %s CRC %s PLMN %s asn %s hint %s PBCH %s",
+							position, c.pci, c.tdd ? "TDD" : "FDD", c.mib.valid ? "OK" : "--", c.mib.systemFrameNumber, c.mib.bandwidthRb, c.mib.antennaPorts,
 							c.sssCorrelation * 100, c.sib1Cfi.valid ? Integer.toString(c.sib1Cfi.cfi) : "--",
 							c.sib1Pdcch.valid ? String.format(Locale.US, "EVM %.1f", c.sib1Pdcch.qpskEvm * 100) : "--",
 							dci, c.sib1Pdsch.resourceElements, c.sib1Pdsch.qpskEvm * 100,
@@ -51,6 +55,16 @@ final class LteProbe {
 							c.sib1.valid && !c.sib1.plmns.isEmpty() ? c.sib1.plmns.get(0) : "--",
 							c.sib1.valid ? "OK" : "--",
 							LteSignalAnalyzer.sib1DciDiagnostics(), LteSignalAnalyzer.pbchDiagnostics()));
+					if(c.sib1.valid){LteSignalAnalyzer.DciData siDci=c.siPdcch.systemDci;String siDciText=siDci.isSystemAllocation()
+							?((siDci.format1C?"1C":"1A")+(siDci.distributed?" dist/g"+siDci.gap:" local")+" RB"+siDci.rbStart+"+"+siDci.rbLength+" MCS"+siDci.mcs+" RV"+siDci.rv+" N1A"+siDci.nPrb1a):"--";
+						System.out.println(String.format(Locale.US,
+							"      SI schedule %s window %dms; scan #%d CFI %s DCI %s SFN %d sf %d; PDSCH %dRE EVM %.1f; TB %db repeats %d CRC %s; ASN %s SIB3/4/5 %s/%s/%s%s",
+							c.sib1.schedules,c.sib1.siWindowMs,c.siScheduleIndex+1,c.siCfi.valid?Integer.toString(c.siCfi.cfi):"--",siDciText,Math.floorMod(c.mib.systemFrameNumber+c.siFrameOffset,1024),c.siSubframe,
+							c.siPdsch.resourceElements,c.siPdsch.qpskEvm*100d,c.siTransport.transportBlockBits,c.siTransport.transmissions,
+							c.siTransport.valid?"OK":"fail",c.si.valid?"OK":c.siTransport.valid?"fail":"waiting",c.si.sib3Valid?"OK":"--",c.si.sib4Valid?"OK":"--",c.si.sib5Valid?"OK":"--",
+							LteSignalAnalyzer.siDiagnostics().length()==0?"":" ("+LteSignalAnalyzer.siDiagnostics()+")"));
+						if(c.si.sib4Valid||c.si.sib5Valid)System.out.println("      Neighbours intra "+c.si.intraFrequencyNeighbours+" inter "+c.si.interFrequencyNeighbours);
+						if(c.si.valid){java.util.Set<Integer> pagingUes=new java.util.LinkedHashSet<Integer>();for(LteSignalAnalyzer.PagingEvent event:c.pagingRecords)pagingUes.add(event.clientNumber);LteSignalAnalyzer.PagingEvent last=c.pagingRecords.isEmpty()?null:c.pagingRecords.get(c.pagingRecords.size()-1);System.out.println("      Paging checked "+c.pagingCheckedFrames+" P-RNTI "+c.pagingEvents.size()+" CRC blocks "+c.pagingCrcOccasions.size()+" records "+c.pagingRecords.size()+" UE "+pagingUes.size()+(last==null?"":" last "+last.identityType+"/"+last.domain+" UE"+last.clientNumber));}}
 				}
 				if (!printed) {
 					LteSignalAnalyzer.Candidate raw = result.candidates.isEmpty()

@@ -5,14 +5,14 @@ import java.util.function.Consumer;
 
 /** Bounded, ordered GPS IQ worker shared by the UI and real-time replay test. */
 final class GpsL1Worker implements AutoCloseable {
-	private static final int MAX_NATIVE_ANALYZER_RATE_HZ = 4_096_000;
-	private static final int CHANNELIZED_TARGET_RATE_HZ = 2_200_000;
-	private static final int GPS_OCCUPIED_BANDWIDTH_HZ = 2_100_000;
 	/* About three seconds at 2.6 MS/s; at wide input rates this primarily bounds
 	 * memory while channelization keeps the analyzer work rate low. */
-	private static final int MAX_QUEUED_BYTES = 16_000_000;
+	/* Acquisition is deliberately heavier than continuous tracking. Keep enough
+	 * real-time IQ for one initial long search instead of turning a slow FFT into
+	 * a destructive three-second reset loop. */
+	private static final int MAX_QUEUED_BYTES = 64_000_000;
 	private final ArrayDeque<Chunk> queue = new ArrayDeque<Chunk>();
-	private final GpsL1SignalAnalyzer analyzer = new GpsL1SignalAnalyzer();
+	private final GpsL1AcquisitionAnalyzer analyzer = new GpsL1AcquisitionAnalyzer();
 	private final Consumer<GpsL1SignalAnalyzer.Result> onResult;
 	private final Thread worker;
 	private volatile boolean closed;
@@ -33,6 +33,15 @@ final class GpsL1Worker implements AutoCloseable {
 		boolean truncated = available > MAX_QUEUED_BYTES;
 		int copyLength = Math.min(available, MAX_QUEUED_BYTES) & ~1;
 		byte[] copy = new byte[copyLength]; System.arraycopy(iq, available - copyLength, copy, 0, copyLength);
+		enqueue(centerHz, sampleRate, copy, truncated);
+	}
+	/** The controller owns this immutable snapshot and may share it with the other workers. */
+	void offerShared(long centerHz, int sampleRate, byte[] iq) {
+		if (iq == null || iq.length < 2 || sampleRate <= 0) return;
+		enqueue(centerHz, sampleRate, iq, iq.length > MAX_QUEUED_BYTES);
+	}
+	private void enqueue(long centerHz, int sampleRate, byte[] copy, boolean truncated) {
+		int copyLength = copy.length;
 		synchronized (queue) {
 			if (closed) return;
 			boolean overflow = truncated || queuedBytes + copyLength > MAX_QUEUED_BYTES;
@@ -64,7 +73,6 @@ final class GpsL1Worker implements AutoCloseable {
 	private void run() {
 		byte[] history = new byte[0]; int historyLength = 0, historyRate = 0;
 		long historyCenter = Long.MIN_VALUE, samplesSinceAcquisition = 0L;
-		IQSubchannelExtractor.Stream channelizer = null;
 		boolean haveAcquisition = false;
 		while (!closed) {
 			Chunk chunk;
@@ -78,30 +86,26 @@ final class GpsL1Worker implements AutoCloseable {
 			if (chunk.reset || chunk.centerHz != historyCenter || chunk.rate != historyRate) {
 				analyzer.resetStream(); historyLength = 0; historyCenter = chunk.centerHz; historyRate = chunk.rate;
 				samplesSinceAcquisition = 0L; haveAcquisition = false;
-				channelizer = needsChannelizer(chunk.centerHz, chunk.rate)
-						? new IQSubchannelExtractor.Stream(chunk.rate,
-								GpsL1SignalAnalyzer.L1_FREQUENCY_HZ - chunk.centerHz,
-								GPS_OCCUPIED_BANDWIDTH_HZ, CHANNELIZED_TARGET_RATE_HZ)
-						: null;
 			}
 			byte[] analysisIq = chunk.iq;
 			long analysisCenter = chunk.centerHz;
 			int analysisRate = chunk.rate;
-			if (channelizer != null) {
-				IQSubchannelExtractor.Result extracted = channelizer.process(chunk.iq, chunk.iq.length);
-				analysisIq = quantize(extracted);
-				analysisCenter = GpsL1SignalAnalyzer.L1_FREQUENCY_HZ;
-				analysisRate = (int) Math.round(extracted.sampleRateHz);
-			}
 			long started = System.nanoTime();
 			analyzer.acceptStream(analysisCenter, analysisRate, analysisIq, analysisIq.length);
 			maximumStreamNanos = Math.max(maximumStreamNanos, System.nanoTime() - started);
 			samplesSinceAcquisition += analysisIq.length / 2;
-			int wanted = Math.max(2, (int) Math.round(analysisRate / 1000d) * 2 * 20);
+			int wanted = Math.max(2, (int) Math.round(analysisRate / 1000d) * 2 * 64);
 			if (history.length != wanted) { history = new byte[wanted]; historyLength = 0; }
 			historyLength = appendHistory(history, historyLength, analysisIq);
-			long intervalSamples = Math.max(1, analysisRate / 2);
-			if (historyLength == history.length && (!haveAcquisition || samplesSinceAcquisition >= intervalSamples)) {
+			long measuredBudgetSamples = maximumAnalyzeNanos <= 0L ? 0L
+					: (long) Math.ceil(analysisRate * (maximumAnalyzeNanos / 1_000_000_000d) * 1.5d);
+			long intervalSamples = Math.max(analysisRate / 2L, measuredBudgetSamples);
+			boolean inputCaughtUp;
+			/* At most a quarter second may wait behind the current block. This avoids
+			 * both starvation on a continuously-fed replay and FFT work on a backlog. */
+			synchronized (queue) { inputCaughtUp = queuedBytes <= analysisRate / 2; }
+			if (historyLength == history.length && inputCaughtUp
+					&& (!haveAcquisition || samplesSinceAcquisition >= intervalSamples)) {
 				started = System.nanoTime();
 				GpsL1SignalAnalyzer.Result result = analyzer.analyze(analysisCenter, analysisRate, history, historyLength);
 				maximumAnalyzeNanos = Math.max(maximumAnalyzeNanos, System.nanoTime() - started);
@@ -109,21 +113,6 @@ final class GpsL1Worker implements AutoCloseable {
 				synchronized (queue) { if (!closed && chunk.generation == generation) onResult.accept(result); }
 			}
 		}
-	}
-	private static boolean needsChannelizer(long centerHz, int rateHz) {
-		int decimation = rateHz / CHANNELIZED_TARGET_RATE_HZ;
-		return rateHz > MAX_NATIVE_ANALYZER_RATE_HZ
-				&& Math.abs(centerHz - GpsL1SignalAnalyzer.L1_FREQUENCY_HZ) + GPS_OCCUPIED_BANDWIDTH_HZ / 2d <= rateHz / 2d
-				&& decimation >= 2 && rateHz / decimation >= 2_200_000;
-	}
-	private static byte[] quantize(IQSubchannelExtractor.Result extracted) {
-		byte[] output = new byte[extracted.samples * 2];
-		double scale = 127d * Math.sqrt(extracted.decimation);
-		for (int index = 0; index < output.length; index++) {
-			int value = (int) Math.round(extracted.iq[index] * scale);
-			output[index] = (byte) Math.max(-127, Math.min(127, value));
-		}
-		return output;
 	}
 	private static int appendHistory(byte[] history, int historyLength, byte[] input) {
 		int length = input.length & ~1;

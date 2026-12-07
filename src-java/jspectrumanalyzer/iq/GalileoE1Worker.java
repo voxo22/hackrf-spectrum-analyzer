@@ -5,7 +5,7 @@ import java.util.function.Consumer;
 
 /** Bounded background worker for progressive Galileo E1-B/C acquisition. */
 final class GalileoE1Worker implements AutoCloseable {
-	private static final int MAX_QUEUED_BYTES = 16_000_000;
+	private static final int MAX_QUEUED_BYTES = 64_000_000;
 	private final ArrayDeque<Chunk> queue = new ArrayDeque<Chunk>();
 	private final GalileoE1SignalAnalyzer analyzer = new GalileoE1SignalAnalyzer();
 	private final Consumer<GalileoE1SignalAnalyzer.Result> onResult;
@@ -26,6 +26,15 @@ final class GalileoE1Worker implements AutoCloseable {
 		boolean truncated = available > MAX_QUEUED_BYTES;
 		int copyLength = Math.min(available, MAX_QUEUED_BYTES) & ~1;
 		byte[] copy = new byte[copyLength]; System.arraycopy(iq, available - copyLength, copy, 0, copyLength);
+		enqueue(centerHz, sampleRate, copy, truncated);
+	}
+	/** The controller owns this immutable snapshot and may share it with the other workers. */
+	void offerShared(long centerHz, int sampleRate, byte[] iq) {
+		if (iq == null || iq.length < 2 || sampleRate <= 0) return;
+		enqueue(centerHz, sampleRate, iq, iq.length > MAX_QUEUED_BYTES);
+	}
+	private void enqueue(long centerHz, int sampleRate, byte[] copy, boolean truncated) {
+		int copyLength = copy.length;
 		synchronized (queue) {
 			if (closed) return;
 			boolean overflow = truncated || queuedBytes + copyLength > MAX_QUEUED_BYTES;
@@ -74,8 +83,11 @@ final class GalileoE1Worker implements AutoCloseable {
 			analyzer.acceptStream(chunk.centerHz, chunk.rate, chunk.iq, chunk.iq.length);
 			historyLength = appendHistory(history, historyLength, chunk.iq);
 			samplesSinceAcquisition += chunk.iq.length / 2;
-			long intervalSamples = Math.max(1, chunk.rate / 2);
-			if (historyLength == history.length && samplesSinceAcquisition >= intervalSamples) {
+			long measuredBudgetSamples = maximumAnalyzeNanos <= 0L ? 0L
+					: (long) Math.ceil(chunk.rate * (maximumAnalyzeNanos / 1_000_000_000d) * 1.5d);
+			long intervalSamples = Math.max(chunk.rate / 2L, measuredBudgetSamples);
+			boolean inputCaughtUp; synchronized (queue) { inputCaughtUp = queuedBytes <= chunk.rate / 2; }
+			if (historyLength == history.length && inputCaughtUp && samplesSinceAcquisition >= intervalSamples) {
 				long started = System.nanoTime();
 				GalileoE1SignalAnalyzer.Result result = analyzer.analyze(chunk.centerHz, chunk.rate, history, historyLength);
 				maximumAnalyzeNanos = Math.max(maximumAnalyzeNanos, System.nanoTime() - started);

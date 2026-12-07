@@ -28,10 +28,8 @@ import javax.swing.SwingConstants;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 
-/** Satellite rows for the one currently selected GNSS L1 decoder. */
+/** Detected and retained satellite rows for the automatic GNSS L1 decoder. */
 final class GpsL1SatelliteTablePanel extends JPanel {
-	/** Trial UI switch: false restores the former candidates-plus-decoded-rows view. */
-	private static final boolean SHOW_ALL_SATELLITES = true;
 	private static final Color HEADER_BG = Color.BLACK, HEADER_FG = Color.WHITE, HEADER_BORDER = new Color(0x555555);
 	private static final Color[] SORT_HEADER_BACKGROUNDS = { new Color(0x17627d), new Color(0x4b557c), new Color(0x685076) };
 	private static final Color ROW_RED = new Color(0x381d20), ROW_YELLOW = new Color(0x39351c), ROW_GREEN = new Color(0x1d3924);
@@ -45,8 +43,6 @@ final class GpsL1SatelliteTablePanel extends JPanel {
 	private final List<RowRecord> displayed = new ArrayList<RowRecord>();
 	private final Map<GnssL1System, Map<String, RowRecord>> retainedBySystem =
 			new EnumMap<GnssL1System, Map<String, RowRecord>>(GnssL1System.class);
-	private final Map<GnssL1System, String> selectedBySystem = new EnumMap<GnssL1System, String>(GnssL1System.class);
-	private GnssL1System system = GnssL1System.GPS;
 	private final JTable table = new JTable(model) {
 		@Override public String getToolTipText(MouseEvent event) {
 			int viewRow = rowAtPoint(event.getPoint()), viewColumn = columnAtPoint(event.getPoint());
@@ -64,7 +60,7 @@ final class GpsL1SatelliteTablePanel extends JPanel {
 		}
 	};
 	private final JLabel sortHint = new JLabel("Decoded satellites stay in the table. Sort: click to add/prioritize; right-click to remove or clear sorting.");
-	private final JLabel status = new JLabel("Waiting for GPS L1 IQ samples...");
+	private final JLabel status = new JLabel("Waiting for GNSS L1/E1 IQ samples...");
 	private final PersistentTableLayout tableLayout;
 	private boolean headerPopupHandled;
 
@@ -108,68 +104,51 @@ final class GpsL1SatelliteTablePanel extends JPanel {
 	@Override public void addNotify() { super.addNotify(); tableLayout.installAndRestore(); }
 	@Override public void removeNotify() { tableLayout.saveAndStop(); super.removeNotify(); }
 
-	void setSystem(GnssL1System value) {
-		if (value == null) value = GnssL1System.GPS;
-		if (system == value) {
-			if (model.getRowCount() == 0) refreshRows(Collections.<RowRecord>emptyList(),
-					"Waiting for " + value.label + " IQ samples...");
-			return;
-		}
+	void refresh(GpsL1SignalAnalyzer.Result gpsResult, GalileoE1SignalAnalyzer.Result galileoResult,
+			BeiDouB1cSignalAnalyzer.Result beidouResult, long centerHz, int rateHz) {
 		String selected = selectedKey();
-		if (selected == null) selectedBySystem.remove(system); else selectedBySystem.put(system, selected);
-		system = value; displayed.clear(); model.setRowCount(0); table.clearSelection();
-		refreshRows(Collections.<RowRecord>emptyList(), "Waiting for " + value.label + " IQ samples...");
-		restoreSelection(selectedBySystem.get(value));
+		List<RowRecord> rows = new ArrayList<RowRecord>();
+		boolean gpsEnabled = GnssL1FrontEnd.coversGps(centerHz, rateHz);
+		boolean beidouEnabled = GnssL1FrontEnd.coversBeidou(centerHz, rateHz);
+		boolean galileoEnabled = GnssL1FrontEnd.coversGalileo(centerHz, rateHz);
+		if (gpsEnabled) {
+			List<RowRecord> current = new ArrayList<RowRecord>();
+			if (gpsResult != null) for (GpsL1SignalAnalyzer.Satellite satellite : gpsResult.satellites)
+				if (satellite.acquired) current.add(gpsRecord(satellite, gpsResult));
+			appendSystemRows(rows, GnssL1System.GPS, current);
+		}
+		if (galileoEnabled) {
+			List<RowRecord> current = new ArrayList<RowRecord>();
+			if (galileoResult != null) for (GalileoE1SignalAnalyzer.Satellite satellite : galileoResult.satellites)
+				if (satellite.acquired) current.add(galileoRecord(satellite));
+			appendSystemRows(rows, GnssL1System.GALILEO, current);
+		}
+		if (beidouEnabled) {
+			List<RowRecord> current = new ArrayList<RowRecord>();
+			if (beidouResult != null) for (BeiDouB1cSignalAnalyzer.Satellite satellite : beidouResult.satellites)
+				if (satellite.acquired) current.add(beidouRecord(satellite, beidouResult));
+			appendSystemRows(rows, GnssL1System.BEIDOU, current);
+		}
+		model.setRowCount(0); displayed.clear();
+		for (RowRecord row : rows) { displayed.add(row); model.addRow(row.values); }
+		restoreSelection(selected);
+		List<String> enabled = new ArrayList<String>();
+		if (gpsEnabled) enabled.add("GPS");
+		if (galileoEnabled) enabled.add("Galileo");
+		if (beidouEnabled) enabled.add("BeiDou");
+		String systems = String.join(" + ", enabled);
+		status.setText((systems.length() == 0 ? "GNSS L1/E1 outside IQ window" : systems)
+				+ "  |  red: lost NAV, yellow: NAV data, green: complete ephemeris");
 	}
 
-	void refresh(GpsL1SignalAnalyzer.Result result) { refreshGps(result); }
-	void refresh(GpsL1SignalAnalyzer.Result result, GalileoE1SignalAnalyzer.Result galileoResult) {
-		if (system == GnssL1System.GALILEO) refreshGalileo(galileoResult); else refreshGps(result);
-	}
-
-	void refreshGps(GpsL1SignalAnalyzer.Result result) {
-		if (system != GnssL1System.GPS) return;
-		List<RowRecord> current = new ArrayList<RowRecord>();
-		if (result != null) for (GpsL1SignalAnalyzer.Satellite satellite : result.satellites)
-			current.add(gpsRecord(satellite, result));
-		refreshRows(current, (result == null ? "GPS waiting" : result.state)
-				+ "  |  red: no live NAV, yellow: NAV data, green: complete ephemeris");
-	}
-
-	void refreshGalileo(GalileoE1SignalAnalyzer.Result result) {
-		if (system != GnssL1System.GALILEO) return;
-		List<RowRecord> current = new ArrayList<RowRecord>();
-		if (result != null) for (GalileoE1SignalAnalyzer.Satellite satellite : result.satellites)
-			current.add(galileoRecord(satellite));
-		refreshRows(current, (result == null ? "Galileo waiting" : result.state)
-				+ "  |  red: no live I/NAV, yellow: I/NAV data, green: complete ephemeris");
-	}
-
-	void refreshBeidou(long centerHz, int rateHz) {
-		refreshBeidou(null, centerHz, rateHz);
-	}
-
-	void refreshBeidou(BeiDouB1cSignalAnalyzer.Result result, long centerHz, int rateHz) {
-		if (system != GnssL1System.BEIDOU) return;
-		List<RowRecord> current = new ArrayList<RowRecord>();
-		if (result != null) for (BeiDouB1cSignalAnalyzer.Satellite satellite : result.satellites)
-			current.add(beidouRecord(satellite, result));
-		refreshRows(current, (result == null ? "BeiDou B1C waiting" : result.state)
-				+ "  |  red: no live NAV, yellow: B-CNAV1 data, green: complete ephemeris");
-	}
-
-	private void refreshRows(List<RowRecord> currentRows, String state) {
-		String selectedKey = selectedKey();
-		Map<String, RowRecord> retained = retainedBySystem.get(system);
+	private void appendSystemRows(List<RowRecord> rows, GnssL1System rowSystem, List<RowRecord> currentRows) {
+		Map<String, RowRecord> retained = retainedBySystem.get(rowSystem);
 		Map<String, RowRecord> current = new LinkedHashMap<String, RowRecord>();
 		for (RowRecord row : currentRows) {
 			current.put(row.key, row);
-			if (row.everDecoded) {
-				RowRecord previous = retained.get(row.key);
-				retained.put(row.key, previous == null ? row : previous.bestHistory(row));
-			}
+			RowRecord previous = retained.get(row.key);
+			retained.put(row.key, previous == null ? row : previous.bestHistory(row));
 		}
-		List<RowRecord> rows = new ArrayList<RowRecord>();
 		List<RowRecord> historical = new ArrayList<RowRecord>(retained.values());
 		Collections.sort(historical, new Comparator<RowRecord>() {
 			@Override public int compare(RowRecord left, RowRecord right) {
@@ -182,26 +161,6 @@ final class GpsL1SatelliteTablePanel extends JPanel {
 			rows.add(live == null ? saved.lost() : live.withHistory(saved));
 		}
 		rows.addAll(current.values());
-		if (SHOW_ALL_SATELLITES) appendMissingSatellites(rows);
-		model.setRowCount(0); displayed.clear();
-		for (RowRecord row : rows) { displayed.add(row); model.addRow(row.values); }
-		restoreSelection(selectedKey); status.setText(state);
-	}
-
-	private void appendMissingSatellites(List<RowRecord> rows) {
-		Map<String, Boolean> present = new LinkedHashMap<String, Boolean>();
-		for (RowRecord row : rows) present.put(row.key, Boolean.TRUE);
-		int count = system == GnssL1System.GPS ? 32 : system == GnssL1System.GALILEO ? 36 : 63;
-		String prefix = system == GnssL1System.GPS ? "G" : system == GnssL1System.GALILEO ? "E" : "C";
-		for (int id = 1; id <= count; id++) {
-			String key = prefix + String.format(Locale.US, "%02d", id);
-			if (!present.containsKey(key)) rows.add(emptyRecord(key));
-		}
-	}
-
-	private static RowRecord emptyRecord(String key) {
-		return new RowRecord(key, new Object[] { key, "No signal", null, null, null, null, "--", "--", "--", "No" },
-				null, -1, 0, false);
 	}
 
 	private static RowRecord gpsRecord(GpsL1SignalAnalyzer.Satellite satellite, GpsL1SignalAnalyzer.Result result) {

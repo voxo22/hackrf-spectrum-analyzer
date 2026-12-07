@@ -673,7 +673,7 @@ public class IQAnalyzerApp {
 				new SignalTestOption("UMTS 3G"),
 				new SignalTestOption("LTE 4G"),
 				new SignalTestOption("NR 5G"),
-				new SignalTestOption(SignalQualityTesterFrame.GPS_MODE),
+				new SignalTestOption(SignalQualityTesterFrame.GNSS_MODE),
 				new SignalTestOption("Bluetooth"),
 				new SignalTestOption("Wi-Fi")
 		});
@@ -1269,7 +1269,7 @@ public class IQAnalyzerApp {
 	}
 
 	static long signalAnalyzerAutoCenterHz(String label) {
-		return label != null && label.startsWith(SignalQualityTesterFrame.GPS_MODE)
+		return label != null && label.startsWith(SignalQualityTesterFrame.GNSS_MODE)
 				? GpsL1SignalAnalyzer.L1_FREQUENCY_HZ : 0L;
 	}
 

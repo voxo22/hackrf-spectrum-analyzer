@@ -25,7 +25,7 @@ import javax.swing.table.TableCellRenderer;
 final class LteCellTablePanel extends JPanel {
 	private static final String WAIT="wait\u2026";
 	private static final String[] COLUMNS = {
-			"PCI", "PLMN", "Country", "Operator / network", "TAC", "Cell ID",
+			"PCI", "RSSI", "PLMN", "Country", "Operator / network", "TAC", "Cell ID", "eNB / sector",
 			"Band", "Duplex", "BW", "Ports", "Air load", "PSS", "SSS", "CFO", "MIB", "SIB1"
 	};
 	private final DefaultTableModel model = new DefaultTableModel(COLUMNS, 0) {
@@ -33,6 +33,7 @@ final class LteCellTablePanel extends JPanel {
 	};
 	private final JTable table = new JTable(model);
 	private final JLabel status = new JLabel("Waiting for LTE cells...");
+	private final PersistentTableLayout tableLayout;
 
 	LteCellTablePanel() {
 		super(new BorderLayout());
@@ -52,23 +53,27 @@ final class LteCellTablePanel extends JPanel {
 		header.setOpaque(true);header.setBackground(new Color(0x202020));header.setForeground(Color.WHITE);
 		header.setBorder(BorderFactory.createMatteBorder(0,0,1,1,new Color(0x555555)));
 		table.getTableHeader().setDefaultRenderer(header);
-		int[] widths={46,90,95,165,55,82,45,58,65,48,70,62,62,72,48,48};
+		int[] widths={46,76,90,95,165,55,82,92,45,58,65,48,70,62,62,72,48,48};
 		for(int q=0;q<widths.length;q++)table.getColumnModel().getColumn(q).setPreferredWidth(widths[q]);
 		DefaultTableCellRenderer centered=new DefaultTableCellRenderer();
 		centered.setHorizontalAlignment(SwingConstants.CENTER);
 		centered.setBackground(Color.BLACK);centered.setForeground(Color.WHITE);
 		for(int q=0;q<COLUMNS.length;q++)table.getColumnModel().getColumn(q).setCellRenderer(centered);
 		TableCellRenderer wrapped=new WrapRenderer();
-		table.getColumnModel().getColumn(1).setCellRenderer(wrapped);
 		table.getColumnModel().getColumn(2).setCellRenderer(wrapped);
 		table.getColumnModel().getColumn(3).setCellRenderer(wrapped);
+		table.getColumnModel().getColumn(4).setCellRenderer(wrapped);
 		status.setBorder(BorderFactory.createEmptyBorder(3,7,3,7));
 		status.setForeground(new Color(0xdddddd));status.setBackground(Color.BLACK);status.setOpaque(true);
 		JScrollPane scroll=new JScrollPane(table);
 		scroll.getViewport().setBackground(Color.BLACK);
 		scroll.setPreferredSize(new Dimension(700,155));
 		add(scroll,BorderLayout.CENTER);add(status,BorderLayout.SOUTH);
+		tableLayout=new PersistentTableLayout(table,COLUMNS.length,PersistentTableLayout.DEFAULT_SETTINGS_FILE,
+				"lte.cells.table.",()->{ });
 	}
+	@Override public void addNotify(){super.addNotify();tableLayout.installAndRestore();}
+	@Override public void removeNotify(){tableLayout.saveAndStop();super.removeNotify();}
 
 	void updateCells(Collection<LteSignalAnalyzer.Candidate> values) {
 		int selected=selectedPci();
@@ -79,9 +84,12 @@ final class LteCellTablePanel extends JPanel {
 		for(LteSignalAnalyzer.Candidate c:snapshot) {
 			String plmn=c.sib1.valid&&!c.sib1.plmns.isEmpty()?String.join("\n",c.sib1.plmns):WAIT;
 			List<PlmnDatabase.Entry> networks=networks(c.sib1.plmns);
+			String site=c.sib1.valid?(c.sib1.cellIdentity>>>8)+" / "+(c.sib1.cellIdentity&0xff):WAIT;
 			model.addRow(new Object[]{
-					c.pci,plmn,c.sib1.valid?countries(networks):WAIT,c.sib1.valid?networkNames(networks):WAIT,
+					c.pci,Double.isFinite(c.rxPowerDbfs)?String.format(Locale.US,"%.1f dBFS",c.rxPowerDbfs):WAIT,
+					plmn,c.sib1.valid?countries(networks):WAIT,c.sib1.valid?networkNames(networks):WAIT,
 					c.sib1.valid?c.sib1.trackingAreaCode:WAIT,c.sib1.valid?c.sib1.cellIdentity:WAIT,
+					site,
 					c.sib1.valid?c.sib1.frequencyBand:WAIT,c.tdd?"TDD":"FDD",c.mib.valid?bandwidth(c.mib.bandwidthRb):WAIT,
 					c.mib.valid?c.mib.antennaPorts:WAIT,
 					c.load.valid?String.format(Locale.US,"%.1f %%",c.load.percent):WAIT,
@@ -136,7 +144,7 @@ final class LteCellTablePanel extends JPanel {
 	private void resizeRows() {
 		for(int row=0;row<table.getRowCount();row++) {
 			int height=23;
-			for(int column=1;column<=3;column++) {
+			for(int column=2;column<=4;column++) {
 				TableCellRenderer renderer=table.getCellRenderer(row,column);
 				Component component=table.prepareRenderer(renderer,row,column);
 				height=Math.max(height,component.getPreferredSize().height+2);

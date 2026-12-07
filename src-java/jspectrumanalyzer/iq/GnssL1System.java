@@ -1,6 +1,6 @@
 package jspectrumanalyzer.iq;
 
-/** Mutually exclusive GNSS L1 decoder pipelines offered by the analyzer. */
+/** Constellation identifiers used by the automatic GNSS L1 pipeline. */
 enum GnssL1System {
 	GPS("GPS L1 C/A"),
 	GALILEO("Galileo E1"),

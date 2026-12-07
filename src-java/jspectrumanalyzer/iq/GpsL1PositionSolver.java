@@ -53,6 +53,11 @@ final class GpsL1PositionSolver {
 					Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Collections.<Integer>emptyList(),
 					Collections.<Integer>emptyList(), Collections.<String>emptyList());
 		}
+		Solution withState(String value) {
+			return new Solution(converged, plausible, value, latitude, longitude, altitude, clockMeters,
+					interSystemBiasMeters, pdop, hdop, vdop, residualRms, receiverTow,
+					usedPrns, usedGalileoSvids, usedSatellites);
+		}
 		private static List<String> gpsIds(List<Integer> prns) {
 			List<String> result = new ArrayList<String>();
 			for (Integer prn : prns) result.add("G" + prn);
