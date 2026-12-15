@@ -34,7 +34,6 @@ final class NrCellTablePanel extends JPanel {
 	private final JTable table = new JTable(model);
 	private final JLabel status = new JLabel("Waiting for 5G NR cells...");
 	private final PersistentTableLayout tableLayout;
-	private boolean v2Mode;
 
 	NrCellTablePanel() {
 		super(new BorderLayout());
@@ -86,8 +85,6 @@ final class NrCellTablePanel extends JPanel {
 	@Override public void addNotify() { super.addNotify(); tableLayout.installAndRestore(); }
 	@Override public void removeNotify() { tableLayout.saveAndStop(); super.removeNotify(); }
 
-	void setV2Mode(boolean value) { v2Mode = value; }
-
 	void updateCells(Collection<NrSignalAnalyzer.Result> values, long centerFrequencyHz) {
 		int selected = selectedPci();
 		List<NrSignalAnalyzer.Result> snapshot = values == null
@@ -109,11 +106,11 @@ final class NrCellTablePanel extends JPanel {
 					cell.sib1.valid && !cell.sib1.frequencyBands.isEmpty()
 							? joinBands(cell.sib1.frequencyBands) : WAIT,
 					cell.load.valid ? String.format(Locale.US, "%.1f %%", cell.load.percent) : WAIT,
-					String.format(Locale.US, v2Mode && cell.ssbSubcarrierSpacingKhz > 0
+					String.format(Locale.US, cell.ssbSubcarrierSpacingKhz > 0
 							? "%.4f MHz / %d kHz" : "%.4f MHz",
 							(centerFrequencyHz + cell.freqOffsetHz) / 1e6,
 							cell.ssbSubcarrierSpacingKhz),
-					cell.iBarSsb >= 0 ? (v2Mode ? cell.iBarSsb : cell.iBarSsb & 3) : WAIT,
+					cell.iBarSsb >= 0 ? cell.iBarSsb : WAIT,
 					String.format(Locale.US, "%.1f %%", cell.pssCorrelation * 100d),
 					String.format(Locale.US, "%.1f %%", cell.sssCorrelation * 100d),
 					cell.dmrsConfirmed ? String.format(Locale.US, "%.1f %%", cell.dmrsCorrelation * 100d) : WAIT,
@@ -121,8 +118,8 @@ final class NrCellTablePanel extends JPanel {
 							: String.format(Locale.US, "%+.0f Hz", cell.candidates.get(0).cfoHz),
 					cell.mib.valid ? "OK" : WAIT,
 					cell.sib1.valid ? "decoded"
-							: v2Mode && cell.pdcch.dci.valid ? "DCI found"
-							: v2Mode && cell.mib.valid && cell.mib.hasType0PdcchCss()
+							: cell.pdcch.dci.valid ? "DCI found"
+							: cell.mib.valid && cell.mib.hasType0PdcchCss()
 									? "scheduled" : sib1Unavailable
 			});
 		}
@@ -147,7 +144,7 @@ final class NrCellTablePanel extends JPanel {
 		status.setText(snapshot.size() + " 5G NR cell" + (snapshot.size() == 1 ? "" : "s")
 				+ " - MIB " + (mib ? "OK" : "waiting") + " - SIB1 "
 				+ (sib1 ? "decoded" : sib1Dci ? "DCI found" : noLocalSib1
-						? "not broadcast" : v2Mode && mib ? "scheduled / searching" : "waiting"));
+						? "not broadcast" : mib ? "scheduled / searching" : "waiting"));
 		resizeRows();
 	}
 

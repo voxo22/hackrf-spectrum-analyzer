@@ -167,10 +167,10 @@ final class NrV2SignalAnalyzer {
 			return rank != 0 ? rank : Double.compare(b.quality, a.quality);
 		});
 		double elapsedMs = (System.nanoTime() - started) / 1_000_000d;
-		String state = results.isEmpty() ? "NR v2 searching 15/30 kHz SSB"
-				: weakDiscovery ? "NR v2 weak/multi-cell refinement found "
+		String state = results.isEmpty() ? "NR searching 15/30 kHz SSB"
+				: weakDiscovery ? "NR weak/multi-cell refinement found "
 				+ results.size() + " cell" + (results.size() == 1 ? "" : "s")
-				: "NR v2 " + (fullDiscovery ? "found " : "tracking ")
+				: "NR " + (fullDiscovery ? "found " : "tracking ")
 				+ results.size() + " cell" + (results.size() == 1 ? "" : "s")
 				+ (systemInformationRunning ? "; Type-0/SIB1 worker active" : "");
 		return new Batch(Collections.unmodifiableList(results), state, acquisitionCandidates,
@@ -384,7 +384,7 @@ final class NrV2SignalAnalyzer {
 					NrV2SignalAnalyzer.this.notifyAll();
 				}
 			}
-		}, "5G NR v2 PBCH/Type-0/SIB1");
+		}, "5G NR PBCH/Type-0/SIB1");
 		worker.setDaemon(true);
 		worker.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
 		worker.start();

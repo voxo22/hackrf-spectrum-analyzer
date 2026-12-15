@@ -9,41 +9,27 @@ import java.util.Map;
 /** Lightweight 5G NR SSB acquisition: PSS/SSS cell search for FR1 15/30 kHz SSB captures. */
 final class NrSignalAnalyzer {
 	private static final int BASE_RATE = 7_680_000;
-	private static final int FFT_SIZE = 512;
 	private static final int SURVEY_RATE = 15_360_000;
 	private static final int SURVEY_FFT = 1024;
 	private static final int SURVEY_CP = 72;
 	private static final int SURVEY_MAX_OFFSET = 260;
-	private static final int SURVEY_CP_CANDIDATES = 1400;
 	private static final int PSS_LENGTH = 127;
 	private static final SurveyConfig[] SURVEY_CONFIGS = {
 			new SurveyConfig(15, 15_360_000, SURVEY_CP, SURVEY_MAX_OFFSET),
 			new SurveyConfig(30, 30_720_000, SURVEY_CP, 340)
 	};
-	private static final int[] CP_CANDIDATES = { 36, 40, 32, 44 };
-	private static final int[] FREQ_OFFSETS = {
-			0, -24, 24, -48, 48, -72, 72, -96, 96, -120, 120, -144, 144, -168, 168, -192, 192
-	};
 	private static final Map<Long, ResampleKernel> RESAMPLE_KERNELS = new LinkedHashMap<Long, ResampleKernel>();
-	private static final double[][][][][] PSS_REFERENCES = buildPssReferences();
 	private static final int[][] PSS_SEQUENCES = buildPssSequences();
 	private static final int[][][] SSS_SEQUENCES = buildSssSequences();
-	private static final double[][][] SURVEY_FILTERS = buildSurveyFilters();
 	private NrLdpcDecoder.SoftBuffer sib1SoftBuffer;
 	private int sib1SoftBufferPci = -1;
-
-	PssSurvey surveyPss(byte[] iq, int length, int sampleRateHz) {
-		return surveyPss(iq, length, sampleRateHz, true, true, false);
-	}
 
 	/**
 	 * PSS/SSS-only front end for the independent NR v2 raster acquisition.  The
 	 * v2 front-end supplies sample-accurate PSS seeds, so this method deliberately
 	 * bypasses the legacy cyclic-prefix candidate search.  PBCH is intentionally
 	 * not attempted here: callers can publish every unambiguous PCI immediately
-	 * and run {@link #decodeV2Details} afterwards on a background worker.  Keeping
-	 * these entry points additive means analyze()/analyzeFast() retain their
-	 * established behaviour.
+	 * and run {@link #decodeV2Details} afterwards on a background worker.
 	 */
 	PssSurvey decodeV2Seeds(byte[] iq, int length, int sampleRateHz,
 			List<NrV2Acquisition.Seed> seeds, int ssbScsKhz) {
@@ -63,8 +49,7 @@ final class NrSignalAnalyzer {
 					0, 0, false, -1, 0, 0, 0, false, 0, MibData.EMPTY,
 					NrPdcchDecoder.Survey.EMPTY, config.ssbSubcarrierSpacingKhz,
 					config.sampleRateHz, config.cpSamples);
-			candidate = decodeSurveySss(resampled[0], resampled[1], candidate,
-					config, false, true, false);
+			candidate = decodeSurveySss(resampled[0], resampled[1], candidate, config);
 			/* The folded v2 acquisition can recover a repeatable PSS below the
 			 * legacy PSS threshold. Only expose such an SSS identity after the
 			 * independent PCI-specific PBCH DM-RS check succeeds. */
@@ -83,8 +68,7 @@ final class NrSignalAnalyzer {
 			 * SSS candidates still return immediately without waiting for PBCH. */
 			if (candidate.pci >= 0 && (candidate.sssCorrelation < 0.38
 					|| candidate.pssCorrelation < 0.40))
-				candidate = decodePbchDmrs(resampled[0], resampled[1], candidate,
-						config, false, true, true);
+				candidate = decodePbchDmrs(resampled[0], resampled[1], candidate, config);
 			if (candidate.pci < 0 || candidate.sssCorrelation >= 0.38
 					&& candidate.pssCorrelation >= 0.40
 					|| candidate.dmrsConfirmed) decoded.add(candidate);
@@ -122,8 +106,7 @@ final class NrSignalAnalyzer {
 		if (inputSamples <= 0) return candidate;
 		double[][] resampled = resample(iq, inputSamples, sampleRateHz,
 				config.sampleRateHz);
-		return decodePbchDmrs(resampled[0], resampled[1], candidate, config,
-				false, true, true);
+		return decodePbchDmrs(resampled[0], resampled[1], candidate, config);
 	}
 
 	/** Runs the OnAir-style, tightly bounded Type-0 search for an already
@@ -153,121 +136,8 @@ final class NrSignalAnalyzer {
 				Collections.singletonList(candidate), 0));
 	}
 
-	private PssSurvey surveyPss(byte[] iq, int length, int sampleRateHz,
-			boolean decodePdcch15, boolean decodePdcch30) {
-		return surveyPss(iq, length, sampleRateHz, decodePdcch15, decodePdcch30, false);
-	}
-
-	private PssSurvey surveyPss(byte[] iq, int length, int sampleRateHz,
-			boolean decodePdcch15, boolean decodePdcch30, boolean fastPdcchOnly) {
-		List<PssSurveyCandidate> merged = new ArrayList<PssSurveyCandidate>();
-		int cpCount = 0;
-		for (SurveyConfig config : SURVEY_CONFIGS) {
-			boolean decodePdcch = config.ssbSubcarrierSpacingKhz == 15 ? decodePdcch15 : decodePdcch30;
-			PssSurvey survey = surveyPss(iq, length, sampleRateHz, config, decodePdcch, fastPdcchOnly);
-			cpCount += survey.cpCandidates;
-			merged.addAll(survey.candidates);
-		}
-		Collections.sort(merged, (a, b) -> {
-			if ((a.pci >= 0) != (b.pci >= 0)) return a.pci >= 0 ? -1 : 1;
-			if (a.dmrsConfirmed != b.dmrsConfirmed) return a.dmrsConfirmed ? -1 : 1;
-			int repeatCompare = Integer.compare(b.periodicRepeats, a.periodicRepeats);
-			if (repeatCompare != 0) return repeatCompare;
-			return Double.compare(b.sssCorrelation, a.sssCorrelation);
-		});
-		List<PssSurveyCandidate> unique = new ArrayList<PssSurveyCandidate>();
-		for (PssSurveyCandidate candidate : merged) {
-			boolean duplicate = false;
-			for (PssSurveyCandidate kept : unique) {
-				if (candidate.pci >= 0 && candidate.pci == kept.pci
-						&& candidate.ssbSubcarrierSpacingKhz == kept.ssbSubcarrierSpacingKhz
-						&& Math.abs(candidate.freqOffsetHz - kept.freqOffsetHz)
-								<= candidate.ssbSubcarrierSpacingKhz * 1000) {
-					duplicate = true;
-					break;
-				}
-			}
-			if (!duplicate) unique.add(candidate);
-			if (unique.size() >= 16) break;
-		}
-		return new PssSurvey(Collections.unmodifiableList(unique), cpCount);
-	}
-
-	private PssSurvey surveyPss(byte[] iq, int length, int sampleRateHz, SurveyConfig config,
-			boolean decodePdcch, boolean fastPdcchOnly) {
-		int inputSamples = Math.min(length, iq == null ? 0 : iq.length) / 2;
-		if (sampleRateHz < 5_000_000 || inputSamples < sampleRateHz / 50) {
-			return new PssSurvey(Collections.<PssSurveyCandidate>emptyList(), 0);
-		}
-		double[][] resampled = resample(iq, inputSamples, sampleRateHz, config.sampleRateHz);
-		double[] inI = resampled[0], inQ = resampled[1];
-		List<CpCandidate> cpCandidates = findCpCandidates(inI, inQ, config);
-		List<PssSurveyCandidate> detected = new ArrayList<PssSurveyCandidate>();
-		for (CpCandidate cp : cpCandidates) {
-			for (int orientation = 0; orientation < 2; orientation++) {
-				PssSurveyCandidate best = spectralPss(inI, inQ, cp, orientation, config);
-				if (best != null) detected.add(best);
-			}
-		}
-		Collections.sort(detected, (a, b) -> Double.compare(b.pssCorrelation, a.pssCorrelation));
-		if (detected.size() > 300) detected = new ArrayList<PssSurveyCandidate>(detected.subList(0, 300));
-		int period = config.sampleRateHz / 50;
-		List<PssSurveyCandidate> confirmed = new ArrayList<PssSurveyCandidate>();
-		for (PssSurveyCandidate candidate : detected) {
-			int repeats = 1;
-			double repeatSum = candidate.pssCorrelation;
-			for (int multiple = 1; multiple <= 3; multiple++) {
-				PssSurveyCandidate match = periodicMatch(detected, candidate, multiple * period);
-				if (match != null) {
-					repeats++;
-					repeatSum += match.pssCorrelation;
-				}
-			}
-			confirmed.add(candidate.withPeriodicity(repeats, repeatSum / repeats));
-		}
-		Collections.sort(confirmed, (a, b) -> {
-			int repeatCompare = Integer.compare(b.periodicRepeats, a.periodicRepeats);
-			if (repeatCompare != 0) return repeatCompare;
-			return Double.compare(b.periodicCorrelation, a.periodicCorrelation);
-		});
-		List<PssSurveyCandidate> unique = new ArrayList<PssSurveyCandidate>();
-		for (PssSurveyCandidate candidate : confirmed) {
-			boolean duplicate = false;
-			for (PssSurveyCandidate kept : unique) {
-				if (candidate.nid2 == kept.nid2 && candidate.iqOrientation == kept.iqOrientation
-						&& Math.abs(candidate.freqOffsetHz - kept.freqOffsetHz)
-								<= config.ssbSubcarrierSpacingKhz * 1000
-						&& Math.abs(Math.floorMod(candidate.sample - kept.sample, period)) <= 160) {
-					duplicate = true;
-					break;
-				}
-			}
-			if (!duplicate) unique.add(candidate);
-			if (unique.size() >= 12) break;
-		}
-		List<PssSurveyCandidate> decoded = new ArrayList<PssSurveyCandidate>();
-		for (PssSurveyCandidate candidate : unique)
-			decoded.add(decodeSurveySss(inI, inQ, candidate, config, decodePdcch,
-					fastPdcchOnly));
-		Collections.sort(decoded, (a, b) -> {
-			if ((a.pci >= 0) != (b.pci >= 0)) return a.pci >= 0 ? -1 : 1;
-			int repeatCompare = Integer.compare(b.periodicRepeats, a.periodicRepeats);
-			if (repeatCompare != 0) return repeatCompare;
-			return Double.compare(b.sssCorrelation, a.sssCorrelation);
-		});
-		return new PssSurvey(Collections.unmodifiableList(decoded), cpCandidates.size());
-	}
-
 	private static PssSurveyCandidate decodeSurveySss(double[] inI, double[] inQ,
-			PssSurveyCandidate candidate, SurveyConfig config, boolean decodePdcch,
-			boolean fastPdcchOnly) {
-		return decodeSurveySss(inI, inQ, candidate, config, decodePdcch,
-				fastPdcchOnly, true);
-	}
-
-	private static PssSurveyCandidate decodeSurveySss(double[] inI, double[] inQ,
-			PssSurveyCandidate candidate, SurveyConfig config, boolean decodePdcch,
-			boolean fastPdcchOnly, boolean decodePbch) {
+			PssSurveyCandidate candidate, SurveyConfig config) {
 		int bestNid1 = -1, bestDelta = 0, bestRepeats = 0;
 		double best = 0, second = 0;
 		int period = config.sampleRateHz / 50;
@@ -336,21 +206,11 @@ final class NrSignalAnalyzer {
 		double separation = foldedWeak ? 1.08 : 1.35;
 		int pci = best >= sssThreshold && best >= second * separation
 				? 3 * bestNid1 + candidate.nid2 : -1;
-		PssSurveyCandidate withSss = candidate.withSss(pci, bestNid1, best, second, bestDelta, bestRepeats);
-		return pci >= 0 && decodePbch ? decodePbchDmrs(inI, inQ, withSss, config, decodePdcch,
-				fastPdcchOnly) : withSss;
+		return candidate.withSss(pci, bestNid1, best, second, bestDelta, bestRepeats);
 	}
 
 	private static PssSurveyCandidate decodePbchDmrs(double[] inI, double[] inQ,
-			PssSurveyCandidate candidate, SurveyConfig config, boolean decodePdcch,
-			boolean fastPdcchOnly) {
-		return decodePbchDmrs(inI, inQ, candidate, config, decodePdcch,
-				fastPdcchOnly, false);
-	}
-
-	private static PssSurveyCandidate decodePbchDmrs(double[] inI, double[] inQ,
-			PssSurveyCandidate candidate, SurveyConfig config, boolean decodePdcch,
-			boolean fastPdcchOnly, boolean v2) {
+			PssSurveyCandidate candidate, SurveyConfig config) {
 		double[] sums = new double[8];
 		int[] counts = new int[8];
 		double[][][] references = new double[8][][];
@@ -432,34 +292,14 @@ final class NrSignalAnalyzer {
 						pssAt + symbol * (SURVEY_FFT + config.cpSamples), candidate.sample, omega,
 						candidate.iqOrientation);
 			}
-			NrPbchDecoder.Decoded decoded = v2
-					? NrPbchDecoder.decodeV2(symbols, candidate.pci, bestIBar, candidate.centerBin)
-					: NrPbchDecoder.decode(symbols, candidate.pci, bestIBar, candidate.centerBin);
+			NrPbchDecoder.Decoded decoded = NrPbchDecoder.decodeV2(
+					symbols, candidate.pci, bestIBar, candidate.centerBin);
 			if (bestPbch == NrPbchDecoder.Decoded.EMPTY || decoded.crcOk || decoded.evm < bestPbch.evm) {
 				bestPbch = decoded;
 			}
 			if (decoded.crcOk) break;
 		}
-		result = result.withPbch(bestPbch);
-		if (decodePdcch && bestPbch.mib.hasType0PdcchCss()
-				&& (!fastPdcchOnly || fastPdcchSupported(result, bestPbch.mib))) {
-			result = result.withPdcch(NrPdcchDecoder.survey(inI, inQ, result, bestPbch.mib));
-			result.load = estimateDownlinkLoad(inI, inQ, result);
-		}
-		return result;
-	}
-
-	private static boolean fastPdcchSupported(PssSurveyCandidate candidate, MibData mib) {
-		if (!mib.hasType0PdcchCss()) return false;
-		int coreSetIndex = (mib.pdcchConfigSib1 >>> 4) & 15;
-		int searchSpaceIndex = mib.pdcchConfigSib1 & 15;
-		if (candidate.ssbSubcarrierSpacingKhz == 15 && mib.subcarrierSpacingCommonKhz == 15)
-			return coreSetIndex == 7 || coreSetIndex == 6
-					&& (searchSpaceIndex == 2 || searchSpaceIndex == 4)
-					|| coreSetIndex == 3 && searchSpaceIndex == 0
-					|| coreSetIndex == 0 && searchSpaceIndex == 10;
-		return candidate.ssbSubcarrierSpacingKhz == 30 && mib.subcarrierSpacingCommonKhz == 30
-				&& coreSetIndex == 0 && searchSpaceIndex == 4;
+		return result.withPbch(bestPbch);
 	}
 
 	private static LoadData estimateDownlinkLoad(double[] inI, double[] inQ,
@@ -570,138 +410,6 @@ final class NrSignalAnalyzer {
 		return result;
 	}
 
-	private static List<CpCandidate> findCpCandidates(double[] inI, double[] inQ, SurveyConfig config) {
-		List<CpCandidate> blocks = new ArrayList<CpCandidate>();
-		int first = config.cpSamples, last = inI.length - SURVEY_FFT - 1;
-		if (last <= first) return blocks;
-		double cr = 0, ci = 0, pa = 0, pb = 0;
-		for (int n = 0; n < config.cpSamples; n++) {
-			int a = first - config.cpSamples + n, b = first + SURVEY_FFT - config.cpSamples + n;
-			double ar = inI[a], ai = inQ[a], br = inI[b], bi = inQ[b];
-			cr += ar * br + ai * bi;
-			ci += ai * br - ar * bi;
-			pa += ar * ar + ai * ai;
-			pb += br * br + bi * bi;
-		}
-		final int blockSize = 128;
-		CpCandidate blockBest = null;
-		for (int useful = first; useful <= last; useful++) {
-			double metric = Math.hypot(cr, ci) / Math.sqrt(Math.max(1e-18, pa * pb));
-			double omega = -Math.atan2(ci, cr) / SURVEY_FFT;
-			CpCandidate current = new CpCandidate(useful, metric, omega);
-			if (blockBest == null || current.cpCorrelation > blockBest.cpCorrelation) blockBest = current;
-			if ((useful - first + 1) % blockSize == 0) {
-				blocks.add(blockBest);
-				blockBest = null;
-			}
-			if (useful == last) break;
-			int oldA = useful - config.cpSamples, oldB = useful + SURVEY_FFT - config.cpSamples;
-			int newA = useful, newB = useful + SURVEY_FFT;
-			double ar = inI[oldA], ai = inQ[oldA], br = inI[oldB], bi = inQ[oldB];
-			cr -= ar * br + ai * bi;
-			ci -= ai * br - ar * bi;
-			pa -= ar * ar + ai * ai;
-			pb -= br * br + bi * bi;
-			ar = inI[newA]; ai = inQ[newA]; br = inI[newB]; bi = inQ[newB];
-			cr += ar * br + ai * bi;
-			ci += ai * br - ar * bi;
-			pa += ar * ar + ai * ai;
-			pb += br * br + bi * bi;
-		}
-		if (blockBest != null) blocks.add(blockBest);
-		Collections.sort(blocks, (a, b) -> Double.compare(b.cpCorrelation, a.cpCorrelation));
-		List<CpCandidate> result = new ArrayList<CpCandidate>();
-		for (CpCandidate candidate : blocks) {
-			boolean near = false;
-			for (CpCandidate kept : result) if (Math.abs(candidate.sample - kept.sample) < 256) {
-				near = true;
-				break;
-			}
-			if (!near) result.add(candidate);
-			if (result.size() >= SURVEY_CP_CANDIDATES) break;
-		}
-		return result;
-	}
-
-	private static PssSurveyCandidate spectralPss(double[] inI, double[] inQ, CpCandidate cp, int orientation,
-			SurveyConfig config) {
-		double[] binsR = new double[SURVEY_FFT], binsI = new double[SURVEY_FFT];
-		for (int n = 0; n < SURVEY_FFT; n++) {
-			double phase = -cp.omega * n, ca = Math.cos(phase), sa = Math.sin(phase);
-			double ar = inI[cp.sample + n], ai = inQ[cp.sample + n];
-			double re = ar * ca - ai * sa, im = ar * sa + ai * ca;
-			binsR[n] = re;
-			binsI[n] = orientation == 0 ? im : -im;
-		}
-		fft(binsR, binsI, false);
-		double[] transformedR = binsR.clone(), transformedI = binsI.clone();
-		fft(transformedR, transformedI, false);
-		double best = 0;
-		int bestNid2 = -1, bestCenter = 0;
-		for (int nid2 = 0; nid2 < 3; nid2++) {
-			double[] corrR = new double[SURVEY_FFT], corrI = new double[SURVEY_FFT];
-			for (int n = 0; n < SURVEY_FFT; n++) {
-				double ar = transformedR[n], ai = transformedI[n];
-				double br = SURVEY_FILTERS[nid2][0][n], bi = SURVEY_FILTERS[nid2][1][n];
-				corrR[n] = ar * br - ai * bi;
-				corrI[n] = ar * bi + ai * br;
-			}
-			fft(corrR, corrI, true);
-			for (int center = -config.maxOffsetBins; center <= config.maxOffsetBins; center++) {
-				double power = 0;
-				for (int d = -63; d <= 63; d++) {
-					int bin = Math.floorMod(center + d, SURVEY_FFT);
-					power += binsR[bin] * binsR[bin] + binsI[bin] * binsI[bin];
-				}
-				if (power <= 1e-18) continue;
-				int bin = Math.floorMod(center, SURVEY_FFT);
-				double score = Math.hypot(corrR[bin], corrI[bin]) / Math.sqrt(power * PSS_LENGTH);
-				if (score > best) {
-					best = score;
-					bestNid2 = nid2;
-					bestCenter = center;
-				}
-			}
-		}
-		if (bestNid2 < 0) return null;
-		double cfoHz = cp.omega * config.sampleRateHz / (2d * Math.PI);
-		int frequency = (int)Math.round((orientation == 0 ? bestCenter : -bestCenter)
-				* config.ssbSubcarrierSpacingKhz * 1000d + cfoHz);
-		return new PssSurveyCandidate(bestNid2, best, cp.cpCorrelation, cp.sample, frequency,
-				orientation == 0 ? 1 : -1, cfoHz, 1, best, bestCenter,
-				-1, -1, 0, 0, 0, 0, false, -1, 0, 0, 0,
-				false, 0, MibData.EMPTY, NrPdcchDecoder.Survey.EMPTY,
-				config.ssbSubcarrierSpacingKhz, config.sampleRateHz, config.cpSamples);
-	}
-
-	private static PssSurveyCandidate periodicMatch(List<PssSurveyCandidate> candidates,
-			PssSurveyCandidate anchor, int distance) {
-		PssSurveyCandidate best = null;
-		for (int direction : new int[] { -1, 1 }) {
-			int expected = anchor.sample + direction * distance;
-			for (PssSurveyCandidate candidate : candidates) {
-				if (candidate == anchor || candidate.nid2 != anchor.nid2
-						|| candidate.iqOrientation != anchor.iqOrientation) continue;
-				if (Math.abs(candidate.sample - expected) > 180
-						|| Math.abs(candidate.freqOffsetHz - anchor.freqOffsetHz)
-								> anchor.ssbSubcarrierSpacingKhz * 1000) continue;
-				if (best == null || candidate.pssCorrelation > best.pssCorrelation) best = candidate;
-			}
-		}
-		return best;
-	}
-
-	private static double[][][] buildSurveyFilters() {
-		double[][][] result = new double[3][2][SURVEY_FFT];
-		for (int nid2 = 0; nid2 < 3; nid2++) {
-			for (int d = -63; d <= 63; d++) {
-				result[nid2][0][Math.floorMod(-d, SURVEY_FFT)] = PSS_SEQUENCES[nid2][d + 63];
-			}
-			fft(result[nid2][0], result[nid2][1], false);
-		}
-		return result;
-	}
-
 	private static void fft(double[] real, double[] imag, boolean inverse) {
 		int size = real.length;
 		for (int i = 1, j = 0; i < size; i++) {
@@ -733,46 +441,6 @@ final class NrSignalAnalyzer {
 			real[n] /= size;
 			imag[n] /= size;
 		}
-	}
-
-	Result analyze(byte[] iq, int length, int sampleRateHz) {
-		PssSurvey survey = surveyPss(iq, length, sampleRateHz);
-		return resultFromSurvey(survey);
-	}
-
-	Result analyzeFast(byte[] iq, int length, int sampleRateHz) {
-		PssSurvey survey = surveyPss(iq, length, sampleRateHz, true, true, true);
-		return resultFromSurvey(survey);
-	}
-
-	/* MIB-only fallback for FR1 high-band / Case C acquisition.  Keep this
-	 * separate from analyzeFast() so the established 15 kHz path is unchanged. */
-	Result analyzeFast30Mib(byte[] iq, int length, int sampleRateHz) {
-		PssSurvey survey = surveyPss(iq, length, sampleRateHz, SURVEY_CONFIGS[1], false, true);
-		return resultFromSurvey(survey);
-	}
-
-	Result analyzeFastWithContext(byte[] iq, int length, byte[] context, int contextLength,
-			int iqOffsetBytes, int sampleRateHz) {
-		PssSurvey survey = surveyPss(iq, length, sampleRateHz, true, false, true);
-		Result initial = resultFromSurvey(survey);
-		if (initial.sib1.valid || survey.candidates.isEmpty() || context == null
-				|| contextLength <= length || iqOffsetBytes < 0) return initial;
-		PssSurveyCandidate primary = survey.candidates.get(0);
-		if (!primary.mib.valid || !fastPdcchSupported(primary, primary.mib)) return initial;
-		int contextSamples = Math.min(contextLength, context.length) / 2;
-		double[][] resampled = resample(context, contextSamples, sampleRateHz,
-				primary.surveySampleRateHz);
-		int sampleOffset = (int)Math.round(iqOffsetBytes * .5d * primary.surveySampleRateHz
-				/ sampleRateHz);
-		PssSurveyCandidate anchored = primary.withSampleOffset(sampleOffset);
-		anchored = anchored.withPdcch(NrPdcchDecoder.survey(
-				resampled[0], resampled[1], anchored, anchored.mib));
-		anchored.load = estimateDownlinkLoad(resampled[0], resampled[1], anchored);
-		List<PssSurveyCandidate> extended = new ArrayList<PssSurveyCandidate>(survey.candidates);
-		extended.set(0, anchored);
-		return resultFromSurvey(new PssSurvey(Collections.unmodifiableList(extended),
-				survey.cpCandidates));
 	}
 
 	private Result resultFromSurvey(PssSurvey survey) {
@@ -827,374 +495,6 @@ final class NrSignalAnalyzer {
 				surveyPrimary.ssbSubcarrierSpacingKhz);
 	}
 
-	@SuppressWarnings("unused")
-	private Result analyzeLegacy(byte[] iq, int length, int sampleRateHz) {
-		int inputSamples = Math.min(length, iq == null ? 0 : iq.length) / 2;
-		if (sampleRateHz < 5_000_000 || inputSamples < sampleRateHz / 100) {
-			return Result.empty("Need >= 5 MS/s and 10 ms of 5G NR IQ");
-		}
-		double[][] resampled = resample(iq, inputSamples, sampleRateHz, BASE_RATE);
-		double[] inI = resampled[0], inQ = resampled[1];
-		int samples = inI.length;
-		if (samples < FFT_SIZE * 8) {
-			return Result.empty("5G NR PSS sampling geometry unavailable");
-		}
-		int step = 32;
-		int acquisitionSamples = Math.min(samples, BASE_RATE / 25);
-		List<Peak> peaks = new ArrayList<Peak>();
-		List<Candidate> candidates = new ArrayList<Candidate>();
-		Peak strongestPss = null;
-		for (int freqOffset : FREQ_OFFSETS) {
-			for (int nid2 = 0; nid2 < 3; nid2++) {
-				for (int orientation = 0; orientation < 2; orientation++) for (boolean reversed : new boolean[] { false }) {
-					Peak peak = findPeak(inI, inQ, nid2, freqOffset, orientation, reversed, acquisitionSamples, step);
-					if (peak == null) continue;
-					if (strongestPss == null || peak.pssCorrelation > strongestPss.pssCorrelation) strongestPss = peak;
-					if (peak.pssCorrelation >= 0.13) peaks.add(peak);
-				}
-			}
-		}
-		Collections.sort(peaks, (a, b) -> Double.compare(b.pssCorrelation, a.pssCorrelation));
-		List<Peak> uniquePeaks = new ArrayList<Peak>();
-		for (Peak coarsePeak : peaks) {
-			Peak peak = refinePeak(inI, inQ, coarsePeak);
-			boolean duplicate = false;
-			for (Peak kept : uniquePeaks) {
-				if (peak.nid2 == kept.nid2 && peak.iqOrientation == kept.iqOrientation
-						&& peak.reversed == kept.reversed
-						&& Math.abs(peak.freqOffsetBins - kept.freqOffsetBins) <= 8
-						&& Math.abs(peak.sample - kept.sample) <= 96) {
-					duplicate = true;
-					break;
-				}
-			}
-			if (!duplicate) uniquePeaks.add(peak);
-			if (uniquePeaks.size() >= 4) break;
-		}
-		for (Peak peak : uniquePeaks) candidates.add(decodeSss(inI, inQ, peak));
-		Collections.sort(candidates, (a, b) -> {
-			if ((a.pci >= 0) != (b.pci >= 0)) return a.pci >= 0 ? -1 : 1;
-			int scoreCompare = Double.compare(b.score(), a.score());
-			if (scoreCompare != 0) return scoreCompare;
-			return Double.compare(b.pssCorrelation, a.pssCorrelation);
-		});
-		List<Candidate> unique = new ArrayList<Candidate>();
-		for (Candidate candidate : candidates) {
-			boolean duplicate = false;
-			for (Candidate kept : unique) {
-				if (candidate.pci >= 0 && candidate.pci == kept.pci) {
-					duplicate = true;
-					if (candidate.score() > kept.score()) {
-						unique.remove(kept);
-						unique.add(candidate);
-					}
-					break;
-				}
-			}
-			if (!duplicate) unique.add(candidate);
-			Collections.sort(unique, (a, b) -> Double.compare(b.score(), a.score()));
-			if (unique.size() > 8) unique.remove(unique.size() - 1);
-		}
-		Candidate primary = unique.isEmpty() ? null : unique.get(0);
-		double pss = primary != null ? primary.pssCorrelation : strongestPss == null ? 0 : strongestPss.pssCorrelation;
-		double sss = primary == null ? 0 : primary.sssCorrelation;
-		boolean detected = primary != null && primary.pci >= 0 && sss >= 0.32;
-		double quality = detected ? Math.min(100, 100d * (0.45d * pss / 0.45d + 0.55d * sss / 0.75d))
-				: Math.min(45, pss * 180d);
-		String state = detected ? "5G NR PSS + SSS decoded" : pss >= 0.16 ? "5G NR PSS detected"
-				: pss >= 0.10 ? "Possible 5G NR PSS" : "Searching 5G NR PSS";
-		return new Result(detected, primary == null ? -1 : primary.pci, primary == null ? -1 : primary.nid1,
-				primary == null ? strongestPss == null ? -1 : strongestPss.nid2 : primary.nid2,
-				pss, sss, primary == null ? -1 : primary.sample, primary == null ? 0 : primary.freqOffsetHz,
-				primary == null ? 1 : primary.iqOrientation, quality, state, Collections.unmodifiableList(unique),
-				false, 0, 0, -1, 0, MibData.EMPTY, Sib1Data.EMPTY, LoadData.EMPTY,
-				NrPdcchDecoder.Survey.EMPTY, 0);
-	}
-
-	private static Peak findPeak(double[] inI, double[] inQ, int nid2, int freqOffset, int orientation, boolean reversed,
-			int samples, int step) {
-		double best = 0;
-		int bestAt = -1;
-		for (int at = 0; at + FFT_SIZE <= samples; at += step) {
-			double score = correlation(inI, inQ, PSS_REFERENCES[freqIndex(freqOffset)][nid2][reversed ? 1 : 0],
-					orientation, at);
-			if (score > best) {
-				best = score;
-				bestAt = at;
-			}
-		}
-		if (bestAt < 0) return null;
-		for (int at = Math.max(0, bestAt - step); at <= Math.min(inI.length - FFT_SIZE, bestAt + step); at++) {
-			double score = correlation(inI, inQ, PSS_REFERENCES[freqIndex(freqOffset)][nid2][reversed ? 1 : 0],
-					orientation, at);
-			if (score > best) {
-				best = score;
-				bestAt = at;
-			}
-		}
-		double cfoHz = cyclicPrefixOffset(inI, inQ, bestAt, orientation) * BASE_RATE / (2d * Math.PI);
-		if (orientation != 0) cfoHz = -cfoHz;
-		return new Peak(nid2, best, bestAt, freqOffset, orientation == 0 ? 1 : -1, reversed, cfoHz);
-	}
-
-	private static Peak refinePeak(double[] inI, double[] inQ, Peak coarse) {
-		double best = coarse.pssCorrelation;
-		int bestAt = coarse.sample;
-		double bestFreq = coarse.freqOffsetBins;
-		int orientation = coarse.iqOrientation > 0 ? 0 : 1;
-		for (double freq = coarse.freqOffsetBins - 24; freq <= coarse.freqOffsetBins + 24; freq += 0.5d) {
-			double[][] reference = reference(PSS_SEQUENCES[coarse.nid2], freq, coarse.reversed);
-			for (int at = Math.max(0, coarse.sample - 16);
-					at <= Math.min(inI.length - FFT_SIZE, coarse.sample + 16); at++) {
-				double score = correlation(inI, inQ, reference, orientation, at);
-				if (score > best) {
-					best = score;
-					bestAt = at;
-					bestFreq = freq;
-				}
-			}
-		}
-		double cfoHz = cyclicPrefixOffset(inI, inQ, bestAt, orientation) * BASE_RATE / (2d * Math.PI);
-		if (orientation != 0) cfoHz = -cfoHz;
-		return new Peak(coarse.nid2, best, bestAt, bestFreq, coarse.iqOrientation, coarse.reversed, cfoHz);
-	}
-
-	private static int refineAt(double[] inI, double[] inQ, double[][] reference, int orientation, int expected,
-			int radius) {
-		int bestAt = Math.max(0, Math.min(inI.length - FFT_SIZE, expected));
-		double best = -1;
-		for (int at = Math.max(0, expected - radius); at <= Math.min(inI.length - FFT_SIZE, expected + radius); at++) {
-			double score = correlation(inI, inQ, reference, orientation, at);
-			if (score > best) {
-				best = score;
-				bestAt = at;
-			}
-		}
-		return bestAt;
-	}
-
-	private static Candidate decodeSss(double[] inI, double[] inQ, Peak peak) {
-		int bestPci = -1, bestNid1 = -1, bestCp = 0;
-		double best = 0;
-		double[][] pssReference = reference(PSS_SEQUENCES[peak.nid2], peak.freqOffsetBins, peak.reversed);
-		int orientation = peak.iqOrientation > 0 ? 0 : 1;
-		int period = BASE_RATE / 50;
-		for (int cp : CP_CANDIDATES) {
-			int nominal = peak.sample + 2 * FFT_SIZE + 2 * cp;
-			for (int delta = -48; delta <= 48; delta += 8) {
-				double[] accR = new double[1008], accI = new double[1008];
-				double[] directR = new double[1008], directI = new double[1008];
-				double power = 0, directPower = 0;
-				int repeats = 0;
-				for (int repeat = -4; repeat <= 4; repeat++) {
-					int expectedPss = peak.sample + repeat * period;
-					if (expectedPss < 0 || expectedPss + 3 * FFT_SIZE > inI.length) continue;
-					int localPss = refineAt(inI, inQ, pssReference, orientation, expectedPss, 24);
-					double localScore = correlation(inI, inQ, pssReference, orientation, localPss);
-					if (localScore < 0.12) continue;
-					int sssAt = localPss + (nominal - peak.sample) + delta;
-					if (sssAt < 0 || sssAt + FFT_SIZE > inI.length) continue;
-					double[][] pssBins = extractBins(inI, inQ, localPss, peak.freqOffsetBins, peak.iqOrientation < 0,
-							peak.reversed);
-					double[][] sssBins = extractBins(inI, inQ, sssAt, peak.freqOffsetBins, peak.iqOrientation < 0,
-							peak.reversed);
-					double[] equalized = equalizeSss(pssBins, sssBins, peak.nid2);
-					for (int n = 0; n < PSS_LENGTH; n++) {
-						power += equalized[2 * n] * equalized[2 * n]
-								+ equalized[2 * n + 1] * equalized[2 * n + 1];
-						directPower += sssBins[0][n] * sssBins[0][n] + sssBins[1][n] * sssBins[1][n];
-					}
-					int sssNid2 = peak.nid2;
-					for (int nid1 = 0; nid1 < 336; nid1++) {
-						int index = sssNid2 * 336 + nid1;
-						int[] ref = SSS_SEQUENCES[sssNid2][nid1];
-						double cr = 0, ci = 0;
-						for (int n = 0; n < PSS_LENGTH; n++) {
-							cr += equalized[2 * n] * ref[n];
-							ci += equalized[2 * n + 1] * ref[n];
-						}
-						accR[index] += cr;
-						accI[index] += ci;
-						cr = 0;
-						ci = 0;
-						for (int n = 0; n < PSS_LENGTH; n++) {
-							cr += sssBins[0][n] * ref[n];
-							ci += sssBins[1][n] * ref[n];
-						}
-						directR[index] += cr;
-						directI[index] += ci;
-					}
-					repeats++;
-				}
-				if (repeats == 0 || power <= 1e-12) continue;
-				double norm = Math.sqrt(power * PSS_LENGTH * repeats);
-				double directNorm = Math.sqrt(Math.max(1e-12, directPower * PSS_LENGTH * repeats));
-				int sssNid2 = peak.nid2;
-				for (int nid1 = 0; nid1 < 336; nid1++) {
-					int index = sssNid2 * 336 + nid1;
-					double score = Math.max(Math.hypot(accR[index], accI[index]) / norm,
-							Math.hypot(directR[index], directI[index]) / directNorm);
-					if (score > best) {
-						best = score;
-						bestNid1 = nid1;
-						bestPci = 3 * nid1 + sssNid2;
-						bestCp = cp + delta;
-					}
-				}
-			}
-		}
-		int rawPci = bestPci, rawNid1 = bestNid1, rawNid2 = bestPci >= 0 ? bestPci % 3 : peak.nid2;
-		int decodedPci = best >= 0.32 ? bestPci : -1;
-		int decodedNid1 = best >= 0.32 ? bestNid1 : -1;
-		return new Candidate(decodedPci, decodedNid1, decodedPci >= 0 ? decodedPci % 3 : peak.nid2,
-				rawPci, rawNid1, rawNid2, peak.pssCorrelation, best, peak.sample,
-				(int)Math.round(peak.freqOffsetBins * 15_000d), peak.iqOrientation, bestCp, peak.cfoHz);
-	}
-
-	ExpectedScore scoreExpectedPci(byte[] iq, int length, int sampleRateHz, int expectedPci) {
-		return scoreExpectedPci(iq, length, sampleRateHz, expectedPci, null);
-	}
-
-	ExpectedScore scoreExpectedPci(byte[] iq, int length, int sampleRateHz, int expectedPci, Result acquired) {
-		if (expectedPci < 0 || expectedPci > 1007) {
-			return new ExpectedScore(expectedPci, 0, 0, -1, -1, -1, 0, 1, 0, false);
-		}
-		if (acquired == null) acquired = analyze(iq, length, sampleRateHz);
-		int inputSamples = Math.min(length, iq == null ? 0 : iq.length) / 2;
-		if (sampleRateHz < 5_000_000 || inputSamples < sampleRateHz / 100 || acquired.candidates.isEmpty()) {
-			return new ExpectedScore(expectedPci, 0, 0, -1, -1, -1, 0, 1, 0, false);
-		}
-		double[][] resampled = resample(iq, inputSamples, sampleRateHz, BASE_RATE);
-		int nid1 = expectedPci / 3, nid2 = expectedPci % 3;
-		Peak bestPeak = null;
-		Candidate bestCandidate = null;
-		for (Candidate acquiredCandidate : acquired.candidates) {
-			if (acquiredCandidate.nid2 != nid2) continue;
-			Peak peak = new Peak(nid2, acquiredCandidate.pssCorrelation, acquiredCandidate.sample,
-					acquiredCandidate.freqOffsetHz / 15_000d, acquiredCandidate.iqOrientation, false,
-					acquiredCandidate.cfoHz);
-			Candidate candidate = scoreSssForCell(resampled[0], resampled[1], peak, nid1, nid2);
-			if (bestCandidate == null || candidate.sssCorrelation > bestCandidate.sssCorrelation) {
-				bestPeak = peak;
-				bestCandidate = candidate;
-			}
-		}
-		if (bestCandidate == null || bestPeak == null) {
-			return new ExpectedScore(expectedPci, 0, 0, -1, -1, -1, 0, 1, 0, false);
-		}
-		return new ExpectedScore(expectedPci, bestCandidate.pssCorrelation, bestCandidate.sssCorrelation,
-				bestCandidate.sample, bestCandidate.freqOffsetHz, bestCandidate.cpSamples, bestCandidate.cfoHz,
-				bestCandidate.iqOrientation, bestCandidate.rawPci, bestPeak.reversed);
-	}
-
-	private static Candidate scoreSssForCell(double[] inI, double[] inQ, Peak peak, int nid1, int nid2) {
-		double best = 0;
-		int bestCp = 0;
-		double[][] pssReference = reference(PSS_SEQUENCES[peak.nid2], peak.freqOffsetBins, peak.reversed);
-		int orientation = peak.iqOrientation > 0 ? 0 : 1;
-		int period = BASE_RATE / 50;
-		int[] ref = SSS_SEQUENCES[nid2][nid1];
-		for (int cp : CP_CANDIDATES) {
-			int nominal = peak.sample + 2 * FFT_SIZE + 2 * cp;
-			for (int delta = -80; delta <= 80; delta += 4) {
-				double accR = 0, accI = 0, power = 0;
-				int repeats = 0;
-				for (int repeat = -8; repeat <= 8; repeat++) {
-					int expectedPss = peak.sample + repeat * period;
-					if (expectedPss < 0 || expectedPss + 3 * FFT_SIZE > inI.length) continue;
-					int localPss = refineAt(inI, inQ, pssReference, orientation, expectedPss, 32);
-					double localScore = correlation(inI, inQ, pssReference, orientation, localPss);
-					if (localScore < 0.10) continue;
-					int sssAt = localPss + (nominal - peak.sample) + delta;
-					if (sssAt < 0 || sssAt + FFT_SIZE > inI.length) continue;
-					double[][] pssBins = extractBins(inI, inQ, localPss, peak.freqOffsetBins, peak.iqOrientation < 0,
-							peak.reversed);
-					double[][] sssBins = extractBins(inI, inQ, sssAt, peak.freqOffsetBins, peak.iqOrientation < 0,
-							peak.reversed);
-					double[] equalized = equalizeSss(pssBins, sssBins, peak.nid2);
-					for (int n = 0; n < PSS_LENGTH; n++) {
-						double er = equalized[2 * n], ei = equalized[2 * n + 1];
-						power += er * er + ei * ei;
-						accR += er * ref[n];
-						accI += ei * ref[n];
-					}
-					repeats++;
-				}
-				if (repeats == 0 || power <= 1e-12) continue;
-				double score = Math.hypot(accR, accI) / Math.sqrt(power * PSS_LENGTH * repeats);
-				if (score > best) {
-					best = score;
-					bestCp = cp + delta;
-				}
-			}
-		}
-		return new Candidate(best >= 0.32 ? 3 * nid1 + nid2 : -1, best >= 0.32 ? nid1 : -1,
-				best >= 0.32 ? nid2 : peak.nid2, 3 * nid1 + nid2, nid1, nid2, peak.pssCorrelation,
-				best, peak.sample, (int)Math.round(peak.freqOffsetBins * 15_000d), peak.iqOrientation, bestCp, peak.cfoHz);
-	}
-
-	private static double[] equalizeSss(double[][] pssBins, double[][] sssBins, int nid2) {
-		double[] result = new double[PSS_LENGTH * 2];
-		int[] pss = PSS_SEQUENCES[nid2];
-		for (int n = 0; n < PSS_LENGTH; n++) {
-			double hr = pssBins[0][n] * pss[n], hi = pssBins[1][n] * pss[n];
-			double den = hr * hr + hi * hi;
-			if (den < 1e-9) den = 1e-9;
-			double yr = sssBins[0][n], yi = sssBins[1][n];
-			result[2 * n] = (yr * hr + yi * hi) / den;
-			result[2 * n + 1] = (yi * hr - yr * hi) / den;
-		}
-		return result;
-	}
-
-	private static double[][] extractBins(double[] inI, double[] inQ, int at, double freqOffset, boolean conjugated) {
-		return extractBins(inI, inQ, at, freqOffset, conjugated, false);
-	}
-
-	private static double[][] extractBins(double[] inI, double[] inQ, int at, double freqOffset, boolean conjugated,
-			boolean reversed) {
-		double[][] result = new double[2][PSS_LENGTH];
-		for (int m = 0; m < PSS_LENGTH; m++) {
-			double k = (reversed ? 63 - m : m - 63) + freqOffset;
-			double re = 0, im = 0;
-			for (int n = 0; n < FFT_SIZE; n++) {
-				double a = inI[at + n], b = conjugated ? -inQ[at + n] : inQ[at + n];
-				double p = -2d * Math.PI * k * n / FFT_SIZE;
-				re += a * Math.cos(p) - b * Math.sin(p);
-				im += a * Math.sin(p) + b * Math.cos(p);
-			}
-			result[0][m] = re;
-			result[1][m] = im;
-		}
-		return result;
-	}
-
-	private static double correlation(double[] inI, double[] inQ, double[][] reference, int orientation, int at) {
-		double cr = 0, ci = 0, power = 0;
-		for (int n = 0; n < FFT_SIZE; n++) {
-			double a = inI[at + n], b = inQ[at + n], rr = reference[0][n],
-					ri = orientation == 0 ? reference[1][n] : -reference[1][n];
-			cr += a * rr + b * ri;
-			ci += b * rr - a * ri;
-			power += a * a + b * b;
-		}
-		return power <= 1e-12 ? 0 : Math.hypot(cr, ci) / Math.sqrt(power);
-	}
-
-	private static double cyclicPrefixOffset(double[] inI, double[] inQ, int at, int orientation) {
-		int cp = 36, start = at - cp;
-		if (start < 0 || at + FFT_SIZE > inI.length) return 0;
-		double cr = 0, ci = 0;
-		for (int n = 0; n < cp; n++) {
-			double ar = inI[start + n], ai = orientation == 0 ? inQ[start + n] : -inQ[start + n];
-			double br = inI[at + FFT_SIZE - cp + n], bi = orientation == 0 ? inQ[at + FFT_SIZE - cp + n]
-					: -inQ[at + FFT_SIZE - cp + n];
-			cr += ar * br + ai * bi;
-			ci += ai * br - ar * bi;
-		}
-		return Math.atan2(ci, cr) / FFT_SIZE;
-	}
-
 	private static double[][] resample(byte[] iq, int inputSamples, int inputRate, int outputRate) {
 		int outputSamples = (int)Math.floor(inputSamples * (outputRate / (double)inputRate));
 		double[] re = new double[outputSamples], im = new double[outputSamples];
@@ -1244,23 +544,6 @@ final class NrSignalAnalyzer {
 		return result;
 	}
 
-	private static int freqIndex(int freqOffset) {
-		for (int i = 0; i < FREQ_OFFSETS.length; i++) if (FREQ_OFFSETS[i] == freqOffset) return i;
-		return 0;
-	}
-
-	private static double[][][][][] buildPssReferences() {
-		double[][][][][] result = new double[FREQ_OFFSETS.length][3][2][][];
-		for (int f = 0; f < FREQ_OFFSETS.length; f++) {
-			for (int nid2 = 0; nid2 < 3; nid2++) {
-				int[] sequence = PSS_SEQUENCES == null ? pssSequence(nid2) : PSS_SEQUENCES[nid2];
-				result[f][nid2][0] = reference(sequence, FREQ_OFFSETS[f], false);
-				result[f][nid2][1] = reference(sequence, FREQ_OFFSETS[f], true);
-			}
-		}
-		return result;
-	}
-
 	private static int[][] buildPssSequences() {
 		int[][] result = new int[3][];
 		for (int nid2 = 0; nid2 < 3; nid2++) result[nid2] = pssSequence(nid2);
@@ -1273,27 +556,6 @@ final class NrSignalAnalyzer {
 			for (int nid1 = 0; nid1 < 336; nid1++)
 				result[nid2][nid1] = sssSequence(nid1, nid2);
 		return result;
-	}
-
-	private static double[][] reference(int[] sequence, double freqOffset, boolean reversed) {
-		double[] real = new double[FFT_SIZE], imag = new double[FFT_SIZE];
-		for (int m = 0; m < PSS_LENGTH; m++) {
-			double k = (reversed ? 63 - m : m - 63) + freqOffset;
-			double value = sequence[m];
-			for (int n = 0; n < FFT_SIZE; n++) {
-				double p = 2d * Math.PI * k * n / FFT_SIZE;
-				real[n] += value * Math.cos(p);
-				imag[n] += value * Math.sin(p);
-			}
-		}
-		double energy = 0;
-		for (int n = 0; n < FFT_SIZE; n++) energy += real[n] * real[n] + imag[n] * imag[n];
-		double scale = energy <= 0 ? 1 : 1d / Math.sqrt(energy);
-		for (int n = 0; n < FFT_SIZE; n++) {
-			real[n] *= scale;
-			imag[n] *= scale;
-		}
-		return new double[][] { real, imag };
 	}
 
 	static int[] pssSequence(int nid2) {
@@ -1339,33 +601,6 @@ final class NrSignalAnalyzer {
 					weights[phase][tap] = 2d * cutoff * sinc * window;
 				}
 			}
-		}
-	}
-
-	private static final class Peak {
-		final int nid2, sample, iqOrientation;
-		final double freqOffsetBins;
-		final boolean reversed;
-		final double pssCorrelation, cfoHz;
-		Peak(int nid2, double pssCorrelation, int sample, double freqOffsetBins, int iqOrientation, boolean reversed,
-				double cfoHz) {
-			this.nid2 = nid2;
-			this.pssCorrelation = pssCorrelation;
-			this.sample = sample;
-			this.freqOffsetBins = freqOffsetBins;
-			this.iqOrientation = iqOrientation;
-			this.reversed = reversed;
-			this.cfoHz = cfoHz;
-		}
-	}
-
-	private static final class CpCandidate {
-		final int sample;
-		final double cpCorrelation, omega;
-		CpCandidate(int sample, double cpCorrelation, double omega) {
-			this.sample = sample;
-			this.cpCorrelation = cpCorrelation;
-			this.omega = omega;
 		}
 	}
 
@@ -1425,14 +660,6 @@ final class NrSignalAnalyzer {
 			this.ssbSubcarrierSpacingKhz = ssbSubcarrierSpacingKhz;
 			this.surveySampleRateHz = surveySampleRateHz;
 			this.surveyCpSamples = surveyCpSamples;
-		}
-		PssSurveyCandidate withPeriodicity(int repeats, double correlation) {
-			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
-					iqOrientation, cfoHz, repeats, correlation, centerBin, pci, rawNid1,
-					sssCorrelation, secondSssCorrelation, sssTimingDelta, sssRepeats,
-					dmrsConfirmed, iBarSsb, dmrsCorrelation, secondDmrsCorrelation, dmrsBursts,
-					pbchCrcOk, pbchEvm, mib, pdcch,
-					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
 		}
 		PssSurveyCandidate withSampleOffset(int offset) {
 			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample + offset,
@@ -1525,26 +752,6 @@ final class NrSignalAnalyzer {
 		}
 		double score() {
 			return pci >= 0 ? pssCorrelation * sssCorrelation : pssCorrelation * 0.2d;
-		}
-	}
-
-	static final class ExpectedScore {
-		final int expectedPci, bestRawPci, sample, freqOffsetHz, cpSamples, iqOrientation;
-		final double pssCorrelation, sssCorrelation, cfoHz;
-		final boolean reversed;
-		ExpectedScore(int expectedPci, double pssCorrelation, double sssCorrelation, int sample,
-				int freqOffsetHz, int cpSamples, double cfoHz, int iqOrientation, int bestRawPci,
-				boolean reversed) {
-			this.expectedPci = expectedPci;
-			this.pssCorrelation = pssCorrelation;
-			this.sssCorrelation = sssCorrelation;
-			this.sample = sample;
-			this.freqOffsetHz = freqOffsetHz;
-			this.cpSamples = cpSamples;
-			this.cfoHz = cfoHz;
-			this.iqOrientation = iqOrientation;
-			this.bestRawPci = bestRawPci;
-			this.reversed = reversed;
 		}
 	}
 

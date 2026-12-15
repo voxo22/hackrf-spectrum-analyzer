@@ -679,7 +679,6 @@ public class IQAnalyzerApp {
 				new SignalTestOption("UMTS 3G"),
 				new SignalTestOption("LTE 4G"),
 				new SignalTestOption("NR 5G"),
-				new SignalTestOption("NR 5G v2"),
 				new SignalTestOption(SignalQualityTesterFrame.GNSS_MODE),
 				new SignalTestOption("Bluetooth"),
 				new SignalTestOption("Wi-Fi")
