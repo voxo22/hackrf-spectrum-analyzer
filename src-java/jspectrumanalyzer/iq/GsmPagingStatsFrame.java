@@ -49,6 +49,7 @@ final class GsmPagingStatsFrame extends JFrame {
 		add(tabs, BorderLayout.CENTER);
 		setSize(980, 480);
 		setMinimumSize(new Dimension(760, 350));
+		PersistentWindowSize.install(this, "window.gsm.paging.");
 		timer = new Timer(500, e -> refresh());
 		timer.start();
 	}

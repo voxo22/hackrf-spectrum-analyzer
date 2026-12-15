@@ -646,7 +646,13 @@ public class IQAnalyzerApp {
 				new BandwidthOption("200 kHz", 200_000),
 				new BandwidthOption("500 kHz", 500_000),
 				new BandwidthOption("1 MHz", 1_000_000),
-				new BandwidthOption("8 MHz", 8_000_000)
+				new BandwidthOption("2 MHz", 2_000_000),
+				new BandwidthOption("3 MHz", 3_000_000),
+				new BandwidthOption("4 MHz", 4_000_000),
+				new BandwidthOption("6 MHz", 6_000_000),
+				new BandwidthOption("8 MHz", 8_000_000),
+				new BandwidthOption("10 MHz", 10_000_000),
+				new BandwidthOption("12 MHz", 12_000_000)
 		});
 		channelBandwidthCombo.setSelectedIndex(3);
 		channelBandwidthCombo.addActionListener(e -> applyDspSettingsLive());
@@ -673,6 +679,7 @@ public class IQAnalyzerApp {
 				new SignalTestOption("UMTS 3G"),
 				new SignalTestOption("LTE 4G"),
 				new SignalTestOption("NR 5G"),
+				new SignalTestOption("NR 5G v2"),
 				new SignalTestOption(SignalQualityTesterFrame.GNSS_MODE),
 				new SignalTestOption("Bluetooth"),
 				new SignalTestOption("Wi-Fi")

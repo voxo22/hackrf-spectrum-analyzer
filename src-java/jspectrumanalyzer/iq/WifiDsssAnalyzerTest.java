@@ -24,6 +24,7 @@ public final class WifiDsssAnalyzerTest {
 		assertTrue(analyzer.takeObservations().size() == 1, "beacon observation missing");
 		testFrameClassification();
 		testAdvertisedPhyRates();
+		testWifiGenerationNames();
 		testCountryElement();
 		testConnectedClientsColumn();
 		testProbeRequestClients();
@@ -104,6 +105,38 @@ public final class WifiDsssAnalyzerTest {
 		vht[6] = (byte)0xfa; vht[7] = (byte)0xff;
 		WifiMacFrame vhtFrame = WifiMacFrame.parse(createCapabilityBeacon(vht), 5_180_000_000L);
 		assertTrue("866.7 Mb/s".equals(vhtFrame.maxAdvertisedPhy), vhtFrame.maxAdvertisedPhy);
+	}
+
+	private static void testWifiGenerationNames() {
+		byte[] wifi4 = {
+				1,8,(byte)0x82,(byte)0x84,(byte)0x8b,(byte)0x96,12,24,48,108,
+				45,3,0,0,0
+		};
+		WifiMacFrame ht = WifiMacFrame.parse(createCapabilityBeacon(wifi4), 2_437_000_000L);
+		assertTrue("Wi-Fi 4 (b/g/n)".equals(ht.standards), ht.standards);
+
+		byte[] wifi6 = Arrays.copyOf(wifi4, wifi4.length + 3);
+		wifi6[wifi4.length] = (byte)255; wifi6[wifi4.length + 1] = 1; wifi6[wifi4.length + 2] = 35;
+		WifiMacFrame he = WifiMacFrame.parse(createCapabilityBeacon(wifi6), 2_437_000_000L);
+		assertTrue("Wi-Fi 6 (b/g/n/ax)".equals(he.standards), he.standards);
+
+		byte[] wifi7 = Arrays.copyOf(wifi6, wifi6.length + 3);
+		wifi7[wifi6.length] = (byte)255; wifi7[wifi6.length + 1] = 1; wifi7[wifi6.length + 2] = 108;
+		WifiMacFrame eht = WifiMacFrame.parse(createCapabilityBeacon(wifi7), 2_437_000_000L);
+		assertTrue("Wi-Fi 7 (b/g/n/ax/be)".equals(eht.standards), eht.standards);
+
+		byte[] wifi6Ghz = {(byte)255,1,35};
+		WifiMacFrame he6 = WifiMacFrame.parse(createCapabilityBeacon(wifi6Ghz), 5_955_000_000L);
+		assertTrue("Wi-Fi 6 (ax)".equals(he6.standards), he6.standards);
+
+		byte[] heOperation = {(byte)255,12,36,0,0,2,0,0,0,5,3,15,31,0};
+		WifiMacFrame he160 = WifiMacFrame.parse(createCapabilityBeacon(heOperation), 5_955_000_000L);
+		assertTrue("160 MHz".equals(he160.channelWidth), he160.channelWidth);
+
+		byte[] ehtOperation = {(byte)255,9,106,1,0,0,0,0,4,31,63};
+		WifiMacFrame eht320 = WifiMacFrame.parse(createCapabilityBeacon(ehtOperation), 6_115_000_000L);
+		assertTrue("Wi-Fi 7 (be)".equals(eht320.standards), eht320.standards);
+		assertTrue("320 MHz".equals(eht320.channelWidth), eht320.channelWidth);
 	}
 
 	private static byte[] createCapabilityBeacon(byte[] informationElements) {

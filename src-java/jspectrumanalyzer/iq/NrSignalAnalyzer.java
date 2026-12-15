@@ -36,6 +36,123 @@ final class NrSignalAnalyzer {
 		return surveyPss(iq, length, sampleRateHz, true, true, false);
 	}
 
+	/**
+	 * PSS/SSS-only front end for the independent NR v2 raster acquisition.  The
+	 * v2 front-end supplies sample-accurate PSS seeds, so this method deliberately
+	 * bypasses the legacy cyclic-prefix candidate search.  PBCH is intentionally
+	 * not attempted here: callers can publish every unambiguous PCI immediately
+	 * and run {@link #decodeV2Details} afterwards on a background worker.  Keeping
+	 * these entry points additive means analyze()/analyzeFast() retain their
+	 * established behaviour.
+	 */
+	PssSurvey decodeV2Seeds(byte[] iq, int length, int sampleRateHz,
+			List<NrV2Acquisition.Seed> seeds, int ssbScsKhz) {
+		if (seeds == null || seeds.isEmpty())
+			return new PssSurvey(Collections.<PssSurveyCandidate>emptyList(), 0);
+		SurveyConfig config = ssbScsKhz == 30 ? SURVEY_CONFIGS[1] : SURVEY_CONFIGS[0];
+		int inputSamples = Math.min(length, iq == null ? 0 : iq.length) / 2;
+		if (inputSamples <= 0) return new PssSurvey(
+				Collections.<PssSurveyCandidate>emptyList(), 0);
+		double[][] resampled = resample(iq, inputSamples, sampleRateHz, config.sampleRateHz);
+		List<PssSurveyCandidate> decoded = new ArrayList<PssSurveyCandidate>();
+		for (NrV2Acquisition.Seed seed : seeds) {
+			PssSurveyCandidate candidate = new PssSurveyCandidate(seed.nid2,
+					seed.correlation, 0, seed.surveySample, seed.freqOffsetHz,
+					seed.iqOrientation, seed.cfoHz, seed.repeats,
+					seed.periodicCorrelation, seed.centerBin, -1, -1, 0, 0,
+					0, 0, false, -1, 0, 0, 0, false, 0, MibData.EMPTY,
+					NrPdcchDecoder.Survey.EMPTY, config.ssbSubcarrierSpacingKhz,
+					config.sampleRateHz, config.cpSamples);
+			candidate = decodeSurveySss(resampled[0], resampled[1], candidate,
+					config, false, true, false);
+			/* The folded v2 acquisition can recover a repeatable PSS below the
+			 * legacy PSS threshold. Only expose such an SSS identity after the
+			 * independent PCI-specific PBCH DM-RS check succeeds. */
+			if (candidate.pci < 0 && candidate.rawNid1 >= 0
+					&& candidate.periodicRepeats >= 2 && candidate.pssCorrelation >= .30
+					&& candidate.sssCorrelation >= .30
+					&& candidate.sssCorrelation >= 1.5 * candidate.secondSssCorrelation) {
+				candidate = candidate.withSss(3 * candidate.rawNid1 + candidate.nid2,
+						candidate.rawNid1, candidate.sssCorrelation,
+						candidate.secondSssCorrelation, candidate.sssTimingDelta,
+						candidate.sssRepeats);
+			}
+			/* A folded weak SSS can reveal cells which the old fixed threshold
+			 * discarded, but is not safe enough to publish on its own.  Confirm
+			 * only those marginal identities with PCI-specific PBCH DM-RS.  Strong
+			 * SSS candidates still return immediately without waiting for PBCH. */
+			if (candidate.pci >= 0 && (candidate.sssCorrelation < 0.38
+					|| candidate.pssCorrelation < 0.40))
+				candidate = decodePbchDmrs(resampled[0], resampled[1], candidate,
+						config, false, true, true);
+			if (candidate.pci < 0 || candidate.sssCorrelation >= 0.38
+					&& candidate.pssCorrelation >= 0.40
+					|| candidate.dmrsConfirmed) decoded.add(candidate);
+		}
+		Collections.sort(decoded, (a, b) -> {
+			if (a.mib.valid != b.mib.valid) return a.mib.valid ? -1 : 1;
+			if ((a.pci >= 0) != (b.pci >= 0)) return a.pci >= 0 ? -1 : 1;
+			if (a.dmrsConfirmed != b.dmrsConfirmed) return a.dmrsConfirmed ? -1 : 1;
+			return Double.compare(b.sssCorrelation, a.sssCorrelation);
+		});
+		List<PssSurveyCandidate> unique = new ArrayList<PssSurveyCandidate>();
+		for (PssSurveyCandidate candidate : decoded) {
+			boolean duplicate = false;
+			for (PssSurveyCandidate kept : unique) {
+				if (candidate.pci >= 0 && candidate.pci == kept.pci
+						&& Math.abs(candidate.freqOffsetHz - kept.freqOffsetHz)
+								<= config.ssbSubcarrierSpacingKhz * 1000) {
+					duplicate = true;
+					break;
+				}
+			}
+			if (!duplicate) unique.add(candidate);
+			if (unique.size() >= 12) break;
+		}
+		return new PssSurvey(Collections.unmodifiableList(unique), seeds.size());
+	}
+
+	/** PBCH DM-RS and MIB continuation for a PCI already published by v2. */
+	PssSurveyCandidate decodeV2Details(byte[] iq, int length, int sampleRateHz,
+			PssSurveyCandidate candidate) {
+		if (candidate == null || candidate.pci < 0) return candidate;
+		SurveyConfig config = candidate.ssbSubcarrierSpacingKhz == 30
+				? SURVEY_CONFIGS[1] : SURVEY_CONFIGS[0];
+		int inputSamples = Math.min(length, iq == null ? 0 : iq.length) / 2;
+		if (inputSamples <= 0) return candidate;
+		double[][] resampled = resample(iq, inputSamples, sampleRateHz,
+				config.sampleRateHz);
+		return decodePbchDmrs(resampled[0], resampled[1], candidate, config,
+				false, true, true);
+	}
+
+	/** Runs the OnAir-style, tightly bounded Type-0 search for an already
+	 * acquired v2 cell.  The caller first requests only DCI so it can publish a
+	 * useful result before the substantially more expensive PDSCH/LDPC stage. */
+	PssSurveyCandidate decodeSystemInformationV2(byte[] iq, int length, int sampleRateHz,
+			PssSurveyCandidate candidate, boolean decodePdsch) {
+		if (candidate == null || !candidate.mib.valid || !candidate.mib.hasType0PdcchCss())
+			return candidate;
+		int inputSamples = Math.min(length, iq == null ? 0 : iq.length) / 2;
+		if (inputSamples <= 0) return candidate;
+		double[][] resampled = resample(iq, inputSamples, sampleRateHz,
+				candidate.surveySampleRateHz);
+		PssSurveyCandidate decoded = candidate.withPdcch(NrPdcchDecoder.surveyV2Fast(
+				resampled[0], resampled[1], candidate, candidate.mib, decodePdsch));
+		// The existing estimator uses 15 kHz timing and bin spacing. Do not
+		// publish its numbers for other numerologies until separately implemented.
+		if (candidate.ssbSubcarrierSpacingKhz == 15
+				&& candidate.mib.subcarrierSpacingCommonKhz == 15)
+			decoded.load = estimateDownlinkLoad(resampled[0], resampled[1], decoded);
+		return decoded;
+	}
+
+	Result resultFromCandidate(PssSurveyCandidate candidate) {
+		if (candidate == null) return Result.empty("Searching 5G NR PSS");
+		return resultFromSurvey(new PssSurvey(
+				Collections.singletonList(candidate), 0));
+	}
+
 	private PssSurvey surveyPss(byte[] iq, int length, int sampleRateHz,
 			boolean decodePdcch15, boolean decodePdcch30) {
 		return surveyPss(iq, length, sampleRateHz, decodePdcch15, decodePdcch30, false);
@@ -144,6 +261,13 @@ final class NrSignalAnalyzer {
 	private static PssSurveyCandidate decodeSurveySss(double[] inI, double[] inQ,
 			PssSurveyCandidate candidate, SurveyConfig config, boolean decodePdcch,
 			boolean fastPdcchOnly) {
+		return decodeSurveySss(inI, inQ, candidate, config, decodePdcch,
+				fastPdcchOnly, true);
+	}
+
+	private static PssSurveyCandidate decodeSurveySss(double[] inI, double[] inQ,
+			PssSurveyCandidate candidate, SurveyConfig config, boolean decodePdcch,
+			boolean fastPdcchOnly, boolean decodePbch) {
 		int bestNid1 = -1, bestDelta = 0, bestRepeats = 0;
 		double best = 0, second = 0;
 		int period = config.sampleRateHz / 50;
@@ -203,18 +327,30 @@ final class NrSignalAnalyzer {
 				bestRepeats = repeats;
 			}
 		}
-		double sssThreshold = candidate.pssCorrelation >= 0.75 && candidate.periodicRepeats >= 2
+		boolean foldedWeak = candidate.periodicRepeats >= 2
+				&& candidate.periodicCorrelation >= 0.45
+				&& candidate.pssCorrelation >= 0.50;
+		double sssThreshold = foldedWeak ? 0.14
+				: candidate.pssCorrelation >= 0.75 && candidate.periodicRepeats >= 2
 				? 0.38 : 0.45;
-		int pci = best >= sssThreshold && best >= second * 1.35
+		double separation = foldedWeak ? 1.08 : 1.35;
+		int pci = best >= sssThreshold && best >= second * separation
 				? 3 * bestNid1 + candidate.nid2 : -1;
 		PssSurveyCandidate withSss = candidate.withSss(pci, bestNid1, best, second, bestDelta, bestRepeats);
-		return pci >= 0 ? decodePbchDmrs(inI, inQ, withSss, config, decodePdcch,
+		return pci >= 0 && decodePbch ? decodePbchDmrs(inI, inQ, withSss, config, decodePdcch,
 				fastPdcchOnly) : withSss;
 	}
 
 	private static PssSurveyCandidate decodePbchDmrs(double[] inI, double[] inQ,
 			PssSurveyCandidate candidate, SurveyConfig config, boolean decodePdcch,
 			boolean fastPdcchOnly) {
+		return decodePbchDmrs(inI, inQ, candidate, config, decodePdcch,
+				fastPdcchOnly, false);
+	}
+
+	private static PssSurveyCandidate decodePbchDmrs(double[] inI, double[] inQ,
+			PssSurveyCandidate candidate, SurveyConfig config, boolean decodePdcch,
+			boolean fastPdcchOnly, boolean v2) {
 		double[] sums = new double[8];
 		int[] counts = new int[8];
 		double[][][] references = new double[8][][];
@@ -296,8 +432,9 @@ final class NrSignalAnalyzer {
 						pssAt + symbol * (SURVEY_FFT + config.cpSamples), candidate.sample, omega,
 						candidate.iqOrientation);
 			}
-			NrPbchDecoder.Decoded decoded = NrPbchDecoder.decode(symbols, candidate.pci, bestIBar,
-					candidate.centerBin);
+			NrPbchDecoder.Decoded decoded = v2
+					? NrPbchDecoder.decodeV2(symbols, candidate.pci, bestIBar, candidate.centerBin)
+					: NrPbchDecoder.decode(symbols, candidate.pci, bestIBar, candidate.centerBin);
 			if (bestPbch == NrPbchDecoder.Decoded.EMPTY || decoded.crcOk || decoded.evm < bestPbch.evm) {
 				bestPbch = decoded;
 			}
@@ -686,7 +823,8 @@ final class NrSignalAnalyzer {
 				primary.iqOrientation, quality, state, Collections.unmodifiableList(candidates),
 				surveyPrimary.dmrsConfirmed, surveyPrimary.dmrsCorrelation,
 				surveyPrimary.secondDmrsCorrelation, surveyPrimary.iBarSsb, surveyPrimary.dmrsBursts,
-				surveyPrimary.mib, sib1, surveyPrimary.load, pdcch);
+				surveyPrimary.mib, sib1, surveyPrimary.load, pdcch,
+				surveyPrimary.ssbSubcarrierSpacingKhz);
 	}
 
 	@SuppressWarnings("unused")
@@ -770,7 +908,7 @@ final class NrSignalAnalyzer {
 				pss, sss, primary == null ? -1 : primary.sample, primary == null ? 0 : primary.freqOffsetHz,
 				primary == null ? 1 : primary.iqOrientation, quality, state, Collections.unmodifiableList(unique),
 				false, 0, 0, -1, 0, MibData.EMPTY, Sib1Data.EMPTY, LoadData.EMPTY,
-				NrPdcchDecoder.Survey.EMPTY);
+				NrPdcchDecoder.Survey.EMPTY, 0);
 	}
 
 	private static Peak findPeak(double[] inI, double[] inQ, int nid2, int freqOffset, int orientation, boolean reversed,
@@ -1304,6 +1442,23 @@ final class NrSignalAnalyzer {
 					secondDmrsCorrelation, dmrsBursts, pbchCrcOk, pbchEvm, mib, pdcch,
 					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
 		}
+		/** Rebase a v2 SI capture after its IQ has been mixed to a new center. */
+		PssSurveyCandidate withCenterBin(int newCenterBin, int newFreqOffsetHz) {
+			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample,
+					newFreqOffsetHz, iqOrientation, cfoHz, periodicRepeats, periodicCorrelation,
+					newCenterBin, pci, rawNid1, sssCorrelation, secondSssCorrelation,
+					sssTimingDelta, sssRepeats, dmrsConfirmed, iBarSsb, dmrsCorrelation,
+					secondDmrsCorrelation, dmrsBursts, pbchCrcOk, pbchEvm, mib, pdcch,
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+		}
+		PssSurveyCandidate withSsbIndex(int index) {
+			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample,
+					freqOffsetHz, iqOrientation, cfoHz, periodicRepeats, periodicCorrelation,
+					centerBin, pci, rawNid1, sssCorrelation, secondSssCorrelation,
+					sssTimingDelta, sssRepeats, dmrsConfirmed, index, dmrsCorrelation,
+					secondDmrsCorrelation, dmrsBursts, pbchCrcOk, pbchEvm, mib, pdcch,
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+		}
 		PssSurveyCandidate withSss(int decodedPci, int nid1, double score, double second,
 				int timingDelta, int repeats) {
 			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
@@ -1394,19 +1549,21 @@ final class NrSignalAnalyzer {
 	}
 
 	static final class MibData {
-		static final MibData EMPTY = new MibData(false, -1, -1, -1, -1, -1, false, false);
-		final boolean valid, cellBarred, intraFrequencyReselection;
+		static final MibData EMPTY = new MibData(false, -1, -1, -1, -1, -1,
+				false, false, false);
+		final boolean valid, halfFrame, cellBarred, intraFrequencyReselection;
 		final int systemFrameNumber, subcarrierSpacingCommonKhz, ssbSubcarrierOffset;
 		final int dmrsTypeAPosition, pdcchConfigSib1;
 		MibData(boolean valid, int systemFrameNumber, int subcarrierSpacingCommonKhz,
 				int ssbSubcarrierOffset, int dmrsTypeAPosition, int pdcchConfigSib1,
-				boolean cellBarred, boolean intraFrequencyReselection) {
+				boolean halfFrame, boolean cellBarred, boolean intraFrequencyReselection) {
 			this.valid = valid;
 			this.systemFrameNumber = systemFrameNumber;
 			this.subcarrierSpacingCommonKhz = subcarrierSpacingCommonKhz;
 			this.ssbSubcarrierOffset = ssbSubcarrierOffset;
 			this.dmrsTypeAPosition = dmrsTypeAPosition;
 			this.pdcchConfigSib1 = pdcchConfigSib1;
+			this.halfFrame = halfFrame;
 			this.cellBarred = cellBarred;
 			this.intraFrequencyReselection = intraFrequencyReselection;
 		}
@@ -1485,13 +1642,14 @@ final class NrSignalAnalyzer {
 		final Sib1Data sib1;
 		final LoadData load;
 		final NrPdcchDecoder.Survey pdcch;
+		final int ssbSubcarrierSpacingKhz;
 		final String state;
 		final List<Candidate> candidates;
 		Result(boolean detected, int pci, int nid1, int nid2, double pssCorrelation, double sssCorrelation,
 				int sample, int freqOffsetHz, int iqOrientation, double quality, String state,
 				List<Candidate> candidates, boolean dmrsConfirmed, double dmrsCorrelation,
 				double secondDmrsCorrelation, int iBarSsb, int dmrsBursts, MibData mib, Sib1Data sib1,
-				LoadData load, NrPdcchDecoder.Survey pdcch) {
+				LoadData load, NrPdcchDecoder.Survey pdcch, int ssbSubcarrierSpacingKhz) {
 			this.detected = detected;
 			this.pci = pci;
 			this.nid1 = nid1;
@@ -1513,11 +1671,12 @@ final class NrSignalAnalyzer {
 			this.sib1 = sib1;
 			this.load = load == null ? LoadData.EMPTY : load;
 			this.pdcch = pdcch == null ? NrPdcchDecoder.Survey.EMPTY : pdcch;
+			this.ssbSubcarrierSpacingKhz = ssbSubcarrierSpacingKhz;
 		}
 		static Result empty(String state) {
 			return new Result(false, -1, -1, -1, 0, 0, -1, 0, 1, 0, state,
 					Collections.<Candidate>emptyList(), false, 0, 0, -1, 0, MibData.EMPTY, Sib1Data.EMPTY,
-					LoadData.EMPTY, NrPdcchDecoder.Survey.EMPTY);
+					LoadData.EMPTY, NrPdcchDecoder.Survey.EMPTY, 0);
 		}
 		Result withSystemInformation(MibData decodedMib, Sib1Data decodedSib1) {
 			return withMeasurements(decodedMib, decodedSib1, load);
@@ -1528,7 +1687,8 @@ final class NrSignalAnalyzer {
 					dmrsCorrelation, secondDmrsCorrelation, iBarSsb, dmrsBursts,
 					decodedMib == null ? MibData.EMPTY : decodedMib,
 					decodedSib1 == null ? Sib1Data.EMPTY : decodedSib1,
-					decodedLoad == null ? LoadData.EMPTY : decodedLoad, pdcch);
+					decodedLoad == null ? LoadData.EMPTY : decodedLoad, pdcch,
+					ssbSubcarrierSpacingKhz);
 		}
 	}
 }

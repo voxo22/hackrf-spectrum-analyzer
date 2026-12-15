@@ -9,11 +9,26 @@ final class NrSib1Decoder {
 	private NrSib1Decoder() {}
 
 	static NrSignalAnalyzer.Sib1Data decode(byte[] payload) {
-		if (payload == null || payload.length == 0) return NrSignalAnalyzer.Sib1Data.EMPTY;
-		try {
-			Bits bits = new Bits(payload);
-			if (bits.read(1) != 0 || bits.read(1) != 1) return NrSignalAnalyzer.Sib1Data.EMPTY;
+		return decode(payload, null);
+	}
 
+	static String diagnostic(byte[] payload) {
+		StringBuilder detail = new StringBuilder();
+		decode(payload, detail);
+		return detail.toString();
+	}
+
+	private static NrSignalAnalyzer.Sib1Data decode(byte[] payload, StringBuilder detail) {
+		if (payload == null || payload.length == 0) return NrSignalAnalyzer.Sib1Data.EMPTY;
+		Bits bits = new Bits(payload);
+		String stage = "message choice";
+		try {
+			if (bits.read(1) != 0 || bits.read(1) != 1) {
+				if (detail != null) detail.append("unexpected BCCH message choice at bit ").append(bits.position);
+				return NrSignalAnalyzer.Sib1Data.EMPTY;
+			}
+
+			stage = "SIB1 optional fields";
 			boolean cellSelection = bits.flag();
 			boolean connectionFailure = bits.flag();
 			boolean scheduling = bits.flag();
@@ -22,15 +37,22 @@ final class NrSib1Decoder {
 			boolean lateExtension = bits.flag();
 			bits.skip(1); // nonCriticalExtension (empty in this ASN.1 release)
 
+			stage = "cell selection";
 			if (cellSelection) skipCellSelection(bits);
+			stage = "cell access and PLMN";
 			Identity identity = readCellAccess(bits);
+			stage = "connection failure control";
 			if (connectionFailure) skipConnectionFailure(bits);
 
+			stage = "SI scheduling";
 			Scheduling schedule = scheduling ? readScheduling(bits) : Scheduling.EMPTY;
+			stage = "serving cell configuration";
 			ServingCell serving = servingCell ? readServingCell(bits) : ServingCell.EMPTY;
 			// Fields after servingCellConfigCommon are irrelevant to the table. A late extension
 			// is therefore intentionally not consumed here.
+			stage = "late extension";
 			if (lateExtension && bits.remaining() < 1) throw new DecodeException();
+			if (detail != null) detail.append("OK");
 			return new NrSignalAnalyzer.Sib1Data(true, identity.plmns, identity.cellId,
 					identity.tac, serving.bands, schedule.entries, schedule.windowSlots,
 					serving.carrierBandwidthRb, serving.carrierScsKhz,
@@ -40,6 +62,9 @@ final class NrSib1Decoder {
 					serving.pagingFrameOffsetType, serving.pagingFrameOffset,
 					serving.pagingOccasions, serving.otherSiSearchSpace, serving.pagingSearchSpace);
 		} catch (DecodeException ex) {
+			if (detail != null) detail.append(stage).append(" at bit ").append(bits.position)
+					.append(" of ").append(payload.length * 8)
+					.append(" (unsupported field, invalid value or truncated data)");
 			return NrSignalAnalyzer.Sib1Data.EMPTY;
 		}
 	}

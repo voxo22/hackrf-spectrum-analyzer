@@ -57,6 +57,7 @@ final class UmtsCellDetailsFrame extends JFrame {
 		add(tabs, BorderLayout.CENTER);
 		setSize(850, 500);
 		setMinimumSize(new Dimension(700, 390));
+		PersistentWindowSize.install(this, "window.umts.details.");
 		timer = new Timer(500, e -> refresh());
 		timer.start();
 		refresh();

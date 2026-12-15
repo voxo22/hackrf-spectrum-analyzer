@@ -284,19 +284,34 @@ final class NrLdpcDecoder {
 				|| transportBlockBits == 928 || transportBlockBits == 1032;
 	}
 
+	static boolean supportsTransportBlockV2(int transportBlockBits) {
+		if (transportBlockBits <= 0 || transportBlockBits > 3824
+				|| (transportBlockBits & 7) != 0) return false;
+		return graphForLiftingSize(liftingSizeV2(transportBlockBits)) != null;
+	}
+
 	static Result decode(double[] rateMatched, int transportBlockBits, int rv) {
-		return decode(rateMatched, transportBlockBits, rv, MAX_ITERATIONS);
+		return decode(rateMatched, transportBlockBits, rv, MAX_ITERATIONS, false);
+	}
+
+	static Result decodeV2(double[] rateMatched, int transportBlockBits, int rv) {
+		return decode(rateMatched, transportBlockBits, rv, MAX_ITERATIONS, true);
 	}
 
 	static Result decodeForScore(double[] rateMatched, int transportBlockBits, int rv) {
-		return decode(rateMatched, transportBlockBits, rv, Math.min(8, MAX_ITERATIONS));
+		return decode(rateMatched, transportBlockBits, rv, Math.min(8, MAX_ITERATIONS), false);
+	}
+
+	static Result decodeForScoreV2(double[] rateMatched, int transportBlockBits, int rv) {
+		return decode(rateMatched, transportBlockBits, rv, Math.min(8, MAX_ITERATIONS), true);
 	}
 
 	private static Result decode(double[] rateMatched, int transportBlockBits, int rv,
-			int maxIterations) {
-		if (!supportsTransportBlock(transportBlockBits) || rv < 0 || rv > 3
+			int maxIterations, boolean v2) {
+		if (!(v2 ? supportsTransportBlockV2(transportBlockBits)
+				: supportsTransportBlock(transportBlockBits)) || rv < 0 || rv > 3
 				|| rateMatched.length % 2 != 0) return Result.EMPTY;
-		SoftBuffer buffer = new SoftBuffer(transportBlockBits);
+		SoftBuffer buffer = new SoftBuffer(transportBlockBits, v2);
 		buffer.add(rateMatched, rv);
 		return buffer.decode(maxIterations);
 	}
@@ -305,12 +320,20 @@ final class NrLdpcDecoder {
 		return supportsTransportBlock(transportBlockBits) ? new SoftBuffer(transportBlockBits) : null;
 	}
 
+	static SoftBuffer softBufferV2(int transportBlockBits) {
+		return supportsTransportBlockV2(transportBlockBits)
+				? new SoftBuffer(transportBlockBits, true) : null;
+	}
+
 	private static Result decodeRecovered(double[] circular, int transportBlockBits,
-			int usefulLength, double repetitionAgreement, int maxIterations) {
+			int usefulLength, double repetitionAgreement, int maxIterations,
+			boolean requireZeroSyndrome) {
 		int b = transportBlockBits + 16;
-		int z = liftingSize(transportBlockBits);
+		int z = requireZeroSyndrome ? liftingSize(transportBlockBits)
+				: liftingSizeV2(transportBlockBits);
 		int k = 10 * z, n = 50 * z;
-		int[][] bg2 = baseGraph(transportBlockBits);
+		int[][] bg2 = requireZeroSyndrome ? baseGraph(transportBlockBits)
+				: graphForLiftingSize(z);
 		int filler = k - b;
 		int firstFiller = k - 2 * z - filler;
 		int endFiller = k - 2 * z;
@@ -334,13 +357,16 @@ final class NrLdpcDecoder {
 				updateLayer(soft, checkMessages[row], bg2[row], z);
 			int[] candidate = hardBits(soft, b);
 			int syndrome = syndromeErrors(soft, bg2, z, activeRows);
-			if (crc16Ok(candidate) && syndrome == 0)
+			if (crc16Ok(candidate) && (!requireZeroSyndrome || syndrome == 0)
+					&& (requireZeroSyndrome || hasPayloadInformation(candidate,
+							transportBlockBits)))
 				return result(candidate, transportBlockBits, iterations + 1, repetitionAgreement);
 			if (syndrome == 0) break;
 		}
 		int[] bits = hardBits(soft, b);
 		int syndrome = syndromeErrors(soft, bg2, z, activeRows);
-		boolean valid = crc16Ok(bits) && syndrome == 0;
+		boolean valid = crc16Ok(bits) && (!requireZeroSyndrome || syndrome == 0)
+				&& (requireZeroSyndrome || hasPayloadInformation(bits, transportBlockBits));
 		byte[] payload = new byte[transportBlockBits / 8];
 		if (valid) for (int i = 0; i < transportBlockBits; i++)
 			payload[i / 8] |= bits[i] << (7 - (i & 7));
@@ -348,17 +374,30 @@ final class NrLdpcDecoder {
 				repetitionAgreement, syndrome);
 	}
 
+	/** The all-zero LDPC word also has an all-zero CRC.  It is a useful decoder
+	 * fixed point, but can never be a BCCH-DL-SCH message. */
+	private static boolean hasPayloadInformation(int[] bits, int payloadBits) {
+		for (int i = 0; i < payloadBits; i++) if (bits[i] != 0) return true;
+		return false;
+	}
+
 	static final class SoftBuffer {
 		final int transportBlockBits;
 		private final int z, k, n, firstFiller, endFiller;
+		private final boolean v2;
 		private final double[] circular;
 		private int usefulLength, count;
 		private double agreementSum, lastOverlapAgreement;
 		private int lastOverlapBits;
 
 		private SoftBuffer(int transportBlockBits) {
+			this(transportBlockBits, false);
+		}
+
+		private SoftBuffer(int transportBlockBits, boolean v2) {
 			this.transportBlockBits = transportBlockBits;
-			z = liftingSize(transportBlockBits);
+			this.v2 = v2;
+			z = v2 ? liftingSizeV2(transportBlockBits) : liftingSize(transportBlockBits);
 			k = 10 * z;
 			n = 50 * z;
 			int filler = k - transportBlockBits - 16;
@@ -371,9 +410,24 @@ final class NrLdpcDecoder {
 			if (rateMatched == null || rateMatched.length == 0 || (rateMatched.length & 1) != 0
 					|| rv < 0 || rv > 3) return false;
 			int columns = rateMatched.length / 2;
+			double clip = Double.POSITIVE_INFINITY;
+			if (v2) {
+				double clipRatio = Double.parseDouble(
+						System.getProperty("nr.v2.ldpc.clip", "0"));
+				if (clipRatio > 0) {
+					double mean = 0;
+					for (double value : rateMatched) mean += Math.abs(value);
+					clip = clipRatio * mean / rateMatched.length;
+				}
+			}
 			double[] deinterleaved = new double[rateMatched.length];
-			for (int j = 0; j < columns; j++) for (int i = 0; i < 2; i++)
-				deinterleaved[i * columns + j] = rateMatched[j * 2 + i];
+			if (v2 && Boolean.getBoolean("nr.v2.ldpc.noInterleave")) {
+				System.arraycopy(rateMatched, 0, deinterleaved, 0, rateMatched.length);
+			} else {
+				for (int j = 0; j < columns; j++) for (int i = 0; i < 2; i++)
+					deinterleaved[i * columns + j] = Math.max(-clip,
+							Math.min(clip, rateMatched[j * 2 + i]));
+			}
 			int k0 = z * new int[] { 0, 13, 25, 43 }[rv];
 			int at = 0, walked = 0;
 			double overlapAgree = 0, overlapTotal = 0;
@@ -392,7 +446,10 @@ final class NrLdpcDecoder {
 			}
 			lastOverlapAgreement = overlapTotal == 0 ? 0 : overlapAgree / overlapTotal;
 			lastOverlapBits = overlapBits;
-			usefulLength = Math.max(usefulLength, Math.min(n, k0 + deinterleaved.length));
+			/* Match srsRAN's LDPC rate-recovery return length: k0 + E.  The
+			 * skipped filler positions must not enable an extra check layer. */
+			usefulLength = Math.max(usefulLength,
+					Math.min(n, k0 + deinterleaved.length));
 			agreementSum += repetitionAgreement(deinterleaved, k0, n, firstFiller, endFiller);
 			count++;
 			return true;
@@ -414,10 +471,14 @@ final class NrLdpcDecoder {
 			return decode(MAX_ITERATIONS);
 		}
 
+		Result decodeForScoreV2() {
+			return v2 ? decode(Math.min(8, MAX_ITERATIONS)) : Result.EMPTY;
+		}
+
 		private Result decode(int maxIterations) {
 			if (count == 0) return Result.EMPTY;
 			return decodeRecovered(circular, transportBlockBits, usefulLength,
-					agreementSum / count, maxIterations);
+					agreementSum / count, maxIterations, !v2);
 		}
 	}
 
@@ -441,7 +502,32 @@ final class NrLdpcDecoder {
 		if (transportBlockBits == 736 || transportBlockBits == 768) return 80;
 		if (transportBlockBits == 808) return 88;
 		if (transportBlockBits == 928) return 96;
-		return 112;
+		if (transportBlockBits == 1032) return 112;
+		return 128;
+	}
+
+	/** Select Zc from the complete NR lifting-size table before choosing an
+	 * exponent set. Unsupported exponent sets must not be silently rounded. */
+	private static int liftingSizeV2(int transportBlockBits) {
+		int b = transportBlockBits + 16;
+		int kb = b > 640 ? 10 : b > 560 ? 9 : b > 192 ? 8 : 6;
+		int[] sizes = { 2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18,20,22,24,26,28,30,
+				32,36,40,44,48,52,56,60,64,72,80,88,96,104,112,120,128,144,160,176,
+				192,208,224,240,256,288,320,352,384 };
+		for (int size : sizes) if (kb * size >= b) return size;
+		return 0;
+	}
+
+	private static int[][] graphForLiftingSize(int size) {
+		int[][] families = { {2,4,8,16,32,64,128,256}, {3,6,12,24,48,96,192,384},
+				{5,10,20,40,80,160,320}, {7,14,28,56,112,224},
+				{9,18,36,72,144,288}, {11,22,44,88,176,352},
+				{13,26,52,104,208}, {15,30,60,120,240} };
+		int[][][] graphs = { BG2_32, BG2_96, BG2_80, BG2_112, BG2_72, BG2_88,
+				NrV2LdpcGraphs.SET_6, NrV2LdpcGraphs.SET_7 };
+		for (int i = 0; i < families.length; i++)
+			for (int value : families[i]) if (value == size) return graphs[i];
+		return null;
 	}
 
 	private static int[][] baseGraph(int transportBlockBits) {
@@ -451,7 +537,8 @@ final class NrLdpcDecoder {
 		if (transportBlockBits == 736 || transportBlockBits == 768) return BG2_80;
 		if (transportBlockBits == 808) return BG2_88;
 		if (transportBlockBits == 928) return BG2_96;
-		return BG2_112;
+		if (transportBlockBits == 1032) return BG2_112;
+		return BG2_32; // Z=128 uses the same iLS=0 exponent set as Z=32.
 	}
 
 	private static double repetitionAgreement(double[] deinterleaved, int k0, int n, int firstFiller,

@@ -126,7 +126,9 @@ final class WifiNetworkTablePanel extends JPanel {
 	}
 	synchronized void observe(WifiDsssAnalyzer.Result result, long captureMillis) {
 		if (result == null || !result.fcsValid) return;
-		observe(result.mac, "DSSS", "DSSS " + result.rate, result.levelDbfs,
+		boolean cck = "11 Mb/s".equals(result.rate) || "5.5 Mb/s".equals(result.rate);
+		String phy = cck ? "CCK" : "DSSS";
+		observe(result.mac, phy, phy + " " + result.rate, result.levelDbfs,
 				result.barkerCorrelation, result.cfoHz, result.decodedMillis, captureMillis);
 	}
 	synchronized void observe(WifiSignalAnalyzer.Observation observation) {

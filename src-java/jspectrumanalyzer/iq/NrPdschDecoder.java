@@ -42,9 +42,37 @@ final class NrPdschDecoder {
 
 	static Decoded decode(double[] inI, double[] inQ, NrSignalAnalyzer.PssSurveyCandidate candidate,
 			NrSignalAnalyzer.MibData mib, NrPdcchDecoder.Survey pdcch) {
+		return decode(inI, inQ, candidate, mib, pdcch, false);
+	}
+
+	/** Faster demodulation/LDPC search used only by the independent NR v2 path. */
+	static Decoded decodeV2(double[] inI, double[] inQ,
+			NrSignalAnalyzer.PssSurveyCandidate candidate, NrSignalAnalyzer.MibData mib,
+			NrPdcchDecoder.Survey pdcch) {
+		Decoded primary = decodeAtTiming(inI, inQ, candidate, mib, pdcch, 0, true);
+		/* Acquisition and PDCCH DM-RS already provide sample-accurate timing.  A
+		 * coherent PDSCH estimate should be soft-combined across SI repetitions,
+		 * not re-decoded at twelve inferior timing hypotheses. */
+		if (!Boolean.getBoolean("nr.v2.pdsch.fullTiming")
+				&& (primary.transportBlock.crcOk || primary.dmrsCoherence >= 0.65))
+			return primary;
+		Decoded best = primary;
+		for (int i = 1; i < TIMING_OFFSETS.length; i++) {
+			Decoded trial = decodeAtTiming(inI, inQ, candidate, mib, pdcch,
+					TIMING_OFFSETS[i], true);
+			if (trial.transportBlock.crcOk) return trial;
+			if (betterDecoded(trial, best)) best = trial;
+		}
+		return best;
+	}
+
+	private static Decoded decode(double[] inI, double[] inQ,
+			NrSignalAnalyzer.PssSurveyCandidate candidate, NrSignalAnalyzer.MibData mib,
+			NrPdcchDecoder.Survey pdcch, boolean correctedDmrsMapping) {
 		Decoded best = Decoded.EMPTY;
 		for (int timing : TIMING_OFFSETS) {
-			Decoded trial = decodeAtTiming(inI, inQ, candidate, mib, pdcch, timing);
+			Decoded trial = decodeAtTiming(inI, inQ, candidate, mib, pdcch, timing,
+					correctedDmrsMapping);
 			if (trial.transportBlock.crcOk) return trial;
 			if (betterDecoded(trial, best)) best = trial;
 		}
@@ -68,7 +96,7 @@ final class NrPdschDecoder {
 
 	private static Decoded decodeAtTiming(double[] inI, double[] inQ,
 			NrSignalAnalyzer.PssSurveyCandidate candidate, NrSignalAnalyzer.MibData mib,
-			NrPdcchDecoder.Survey pdcch, int timing) {
+			NrPdcchDecoder.Survey pdcch, int timing, boolean correctedDmrsMapping) {
 		NrPdcchDecoder.Dci dci = pdcch.dci;
 		int[] allocation = timeAllocation(dci.timeAllocation, mib.dmrsTypeAPosition);
 		if (!dci.valid || allocation.length == 0
@@ -80,13 +108,25 @@ final class NrPdschDecoder {
 		int rate = CODE_RATE_X1024[dci.mcs];
 		if (qm != 2 || rate == 0 || dci.rbStart < 0 || dci.rbLength <= 0) return Decoded.EMPTY;
 
-		double omega = candidate.cfoHz * 2d * Math.PI / 15_360_000d;
+		double omega = candidate.cfoHz * 2d * Math.PI
+				/ (correctedDmrsMapping ? candidate.surveySampleRateHz : 15_360_000d);
 		double[][][] symbols = new double[14][][];
 		for (int l = startSymbol; l < startSymbol + symbolLength; l++) {
 			int useful = pdcch.usefulSample + symbolUsefulOffset(l) + timing;
 			if (useful < 0 || useful + FFT > inI.length) return Decoded.EMPTY;
 			symbols[l] = NrSignalAnalyzer.surveySymbol(inI, inQ, useful, candidate.sample, omega,
 					candidate.iqOrientation);
+		}
+		if (correctedDmrsMapping && Boolean.getBoolean("nr.v2.trace")) {
+			StringBuilder scores = new StringBuilder();
+			for (int l = startSymbol; l < startSymbol + symbolLength; l++) {
+				if (scores.length() > 0) scores.append(' ');
+				scores.append(l).append('=')
+						.append(String.format(java.util.Locale.US, "%.2f",
+								dmrsScore(symbols[l], candidate.pci, pdcch.slot, l,
+										dci.rbStart, dci.rbLength, pdcch.coresetBin0)));
+			}
+			System.err.println("NRv2 PDSCH DMRS scan " + scores);
 		}
 
 		double[][][][] channel = new double[dmrsSymbols.length][dci.rbLength][2][12];
@@ -123,9 +163,15 @@ final class NrPdschDecoder {
 				}
 			}
 		}
-		smoothChannel(channel, dci.rbLength);
+		int smoothingRadius = correctedDmrsMapping
+				? Integer.getInteger("nr.v2.channel.smooth", 4) : 4;
+		smoothChannel(channel, dci.rbLength, Math.max(0, smoothingRadius));
 
-		int dataRe = dci.rbLength * (symbolLength * 12 - dmrsSymbols.length * 12);
+		/* DCI 1_0 with L > 2 reserves both type-1 CDM groups without data
+		 * (TS 38.214 5.1.6.2), hence all 12 RE/RB in every DM-RS symbol. */
+		int dmrsRePerRb = 12;
+		int dataRe = dci.rbLength * (symbolLength * 12
+				- dmrsSymbols.length * dmrsRePerRb);
 		double[] llr = new double[dataRe * qm];
 		double[] rawLlrs = new double[dataRe * qm];
 		double[] equalizedR = new double[dataRe], equalizedI = new double[dataRe];
@@ -206,36 +252,59 @@ final class NrPdschDecoder {
 				llr[2 * i + 1] = xi;
 			}
 		}
-		int tbs = transportBlockSize(dci.rbLength, symbolLength, dmrsSymbols.length, qm, rate);
-		DecodeAttempt best = decodeRateMatched(llr, candidate.pci, tbs, dci.rv, dci.qpskSwap, dci.qpskSign);
-		if (!best.result.crcOk && NrLdpcDecoder.supportsTransportBlock(tbs)) {
-			DecodeAttempt raw = decodeRateMatched(rawLlrs, candidate.pci, tbs, dci.rv,
-					dci.qpskSwap, dci.qpskSign);
-			if (raw.result.crcOk) best = raw;
+		int tbs = transportBlockSize(dci.rbLength, symbolLength, dmrsSymbols.length,
+				dmrsRePerRb, qm, rate);
+		DecodeAttempt canonical = correctedDmrsMapping
+				? decodeRateMatched(rawLlrs, candidate.pci, tbs, dci.rv, 0, 1, 1, true)
+				: null;
+		DecodeAttempt best = correctedDmrsMapping
+				? decodeRateMatchedV2(llr, candidate.pci, tbs, dci.rv)
+				: decodeRateMatched(llr, candidate.pci, tbs, dci.rv,
+						dci.qpskSwap, dci.qpskSign, dci.qpskSign, false);
+		if (!best.result.crcOk && supportsTransportBlock(tbs, correctedDmrsMapping)) {
+			DecodeAttempt raw = correctedDmrsMapping
+					? decodeRateMatchedV2(rawLlrs, candidate.pci, tbs, dci.rv)
+					: decodeRateMatched(rawLlrs, candidate.pci, tbs, dci.rv,
+							dci.qpskSwap, dci.qpskSign, dci.qpskSign, false);
+			if (raw.result.crcOk || betterRotation(raw, best)) best = raw;
 		}
-		if (!best.result.crcOk && NrLdpcDecoder.supportsTransportBlock(tbs)) {
+		if (!best.result.crcOk && supportsTransportBlock(tbs, correctedDmrsMapping)) {
 			DecodeAttempt phaseAligned = decodeSymbolRotations(llr, equalizedSymbol, candidate.pci,
-					tbs, dci.rv, dmrsSymbols);
+					tbs, dci.rv, dmrsSymbols, correctedDmrsMapping);
 			if (phaseAligned.result.crcOk || phaseAligned.result.repetitionAgreement
 					> best.result.repetitionAgreement) best = phaseAligned;
 		}
-		if (!best.result.crcOk && NrLdpcDecoder.supportsTransportBlock(tbs)) {
+		if (!best.result.crcOk && supportsTransportBlock(tbs, correctedDmrsMapping)) {
 			DecodeAttempt rawPhaseAligned = decodeSymbolRotations(rawLlrs, equalizedSymbol,
-					candidate.pci, tbs, dci.rv, dmrsSymbols);
-			if (rawPhaseAligned.result.crcOk) best = rawPhaseAligned;
+					candidate.pci, tbs, dci.rv, dmrsSymbols, correctedDmrsMapping);
+			if (rawPhaseAligned.result.crcOk || betterRotation(rawPhaseAligned, best))
+				best = rawPhaseAligned;
+		}
+		/* The phase search ranks hypotheses with a short eight-iteration decode.
+		 * Always give its selected v2 codeword the full iteration budget before
+		 * reporting a CRC failure or deciding that the search has ended. */
+		if (correctedDmrsMapping && !best.result.crcOk && best.llrs.length > 0
+				&& supportsTransportBlock(tbs, true)) {
+			NrLdpcDecoder.Result full = NrLdpcDecoder.decodeV2(best.llrs, tbs, dci.rv);
+			best = new DecodeAttempt(full, best.llrs);
 		}
 		double coherence = coherenceCount == 0 ? 0 : coherenceSum / coherenceCount;
 		double evm = signal == 0 ? 0 : Math.sqrt(error / signal);
 		double qpskCoherence = fourthPower == 0 ? 0 : fourthCoherent / fourthPower;
-		return new Decoded(true, coherence, evm, qpskCoherence, best.llrs.length / qm, best.llrs.length,
-				tbs, best.result, best.llrs, symbolQpskCoherence, startSymbol, symbolLength,
+		/* Each SI redundancy version can carry a different residual QPSK quadrant
+		 * after channel interpolation.  Combine the orientation with the best LDPC
+		 * metric for that occurrence, not an unconditional canonical quadrant. */
+		double[] combiningLlrs = best.llrs;
+		return new Decoded(true, coherence, evm, qpskCoherence,
+				combiningLlrs.length / qm, combiningLlrs.length,
+				tbs, best.result, combiningLlrs, symbolQpskCoherence, startSymbol, symbolLength,
 				dmrsSymbols);
 	}
 
 	private static DecodeAttempt decodeSymbolRotations(double[] llr, int[] symbols, int pci, int tbs,
-			int rv, int[] dmrsSymbols) {
+			int rv, int[] dmrsSymbols, boolean v2) {
 		int[] rotations = new int[14];
-		DecodeAttempt best = evaluatedRotation(llr, symbols, rotations, pci, tbs, rv);
+		DecodeAttempt best = evaluatedRotation(llr, symbols, rotations, pci, tbs, rv, v2);
 		int rotationStep = PHASE_STEPS / 4;
 		for (int pass = 0; pass < 3; pass++) {
 			boolean changed = false;
@@ -245,7 +314,7 @@ final class NrPdschDecoder {
 				DecodeAttempt symbolBest = best;
 				for (int rotation = 0; rotation < PHASE_STEPS; rotation += rotationStep) {
 					rotations[symbol] = rotation;
-					DecodeAttempt trial = evaluatedRotation(llr, symbols, rotations, pci, tbs, rv);
+					DecodeAttempt trial = evaluatedRotation(llr, symbols, rotations, pci, tbs, rv, v2);
 					if (betterRotation(trial, symbolBest)) {
 						symbolBest = trial;
 						selected = rotation;
@@ -264,7 +333,7 @@ final class NrPdschDecoder {
 			for (int symbol = 1; symbol < global.length; symbol++)
 				global[symbol] = (global[symbol] + quadrant * PHASE_STEPS / 4) % PHASE_STEPS;
 			DecodeAttempt trial = rotatedAttempt(llr, symbols, global, pci, tbs, rv);
-			trial = new DecodeAttempt(NrLdpcDecoder.decode(trial.llrs, tbs, rv), trial.llrs);
+			trial = new DecodeAttempt(decodeLdpc(trial.llrs, tbs, rv, v2), trial.llrs);
 			if (trial.result.crcOk) return trial;
 			if (betterRotation(trial, fallback)) fallback = trial;
 		}
@@ -272,9 +341,10 @@ final class NrPdschDecoder {
 	}
 
 	private static DecodeAttempt evaluatedRotation(double[] llr, int[] symbols, int[] rotations,
-			int pci, int tbs, int rv) {
+			int pci, int tbs, int rv, boolean v2) {
 		DecodeAttempt trial = rotatedAttempt(llr, symbols, rotations, pci, tbs, rv);
-		return new DecodeAttempt(NrLdpcDecoder.decodeForScore(trial.llrs, tbs, rv), trial.llrs);
+		return new DecodeAttempt(v2 ? NrLdpcDecoder.decodeForScoreV2(trial.llrs, tbs, rv)
+				: NrLdpcDecoder.decodeForScore(trial.llrs, tbs, rv), trial.llrs);
 	}
 
 	private static boolean betterRotation(DecodeAttempt candidate, DecodeAttempt current) {
@@ -304,15 +374,73 @@ final class NrPdschDecoder {
 		return new DecodeAttempt(new NrLdpcDecoder.Result(false, 0, new byte[0], agreement), ordered);
 	}
 
-	private static DecodeAttempt decodeRateMatched(double[] llr, int pci, int tbs, int rv, int swap, int sign) {
+	private static DecodeAttempt decodeRateMatchedV2(double[] llr, int pci, int tbs, int rv) {
+		DecodeAttempt best = new DecodeAttempt(NrLdpcDecoder.Result.EMPTY, new double[0]);
+		for (int swap = 0; swap < 2; swap++)
+			for (int signR : new int[] { 1, -1 })
+				for (int signI : new int[] { 1, -1 }) {
+					DecodeAttempt trial = decodeRateMatched(llr, pci, tbs, rv,
+							swap, signR, signI, true);
+					if (Boolean.getBoolean("nr.v2.trace"))
+						System.err.println("NRv2 LDPC QPSK swap=" + swap
+								+ " signs=" + signR + "," + signI
+								+ " syn=" + trial.result.syndromeErrors
+								+ " crc=" + trial.result.crcOk);
+					if (trial.result.crcOk) return trial;
+					if (best.result == NrLdpcDecoder.Result.EMPTY
+							|| trial.result.syndromeErrors < best.result.syndromeErrors)
+						best = trial;
+				}
+		return best;
+	}
+
+	private static DecodeAttempt decodeRateMatched(double[] llr, int pci, int tbs, int rv,
+			int swap, int signR, int signI, boolean v2) {
 		int[] scramble = gold((0xffff << 15) + pci, llr.length);
 		double[] ordered = new double[llr.length];
 		for (int i = 0; i < llr.length / 2; i++) {
-			ordered[2 * i] = sign * llr[2 * i + (swap == 0 ? 0 : 1)];
-			ordered[2 * i + 1] = sign * llr[2 * i + (swap == 0 ? 1 : 0)];
+			ordered[2 * i] = signR * llr[2 * i + (swap == 0 ? 0 : 1)];
+			ordered[2 * i + 1] = signI * llr[2 * i + (swap == 0 ? 1 : 0)];
 		}
 		for (int i = 0; i < ordered.length; i++) ordered[i] *= 1 - 2 * scramble[i];
-		return new DecodeAttempt(NrLdpcDecoder.decode(ordered, tbs, rv), ordered);
+		return new DecodeAttempt(decodeLdpc(ordered, tbs, rv, v2), ordered);
+	}
+
+	/** Equivalent QPSK bit/sign orientations of an already descrambled codeword.
+	 * Used to align two SI redundancy versions before soft combining. */
+	static double[][] qpskVariants(double[] descrambled, int pci) {
+		if (descrambled == null || (descrambled.length & 1) != 0)
+			return new double[0][];
+		int[] scramble = gold((0xffff << 15) + pci, descrambled.length);
+		double[] raw = new double[descrambled.length];
+		for (int i = 0; i < raw.length; i++)
+			raw[i] = descrambled[i] * (1 - 2 * scramble[i]);
+		double[][] result = new double[8][descrambled.length];
+		int variant = 0;
+		for (int swap = 0; swap < 2; swap++)
+			for (int signR : new int[] { 1, -1 })
+				for (int signI : new int[] { 1, -1 }) {
+					double[] value = result[variant++];
+					for (int symbol = 0; symbol < raw.length / 2; symbol++) {
+						int even = 2 * symbol, odd = even + 1;
+						value[even] = signR * raw[swap == 0 ? even : odd]
+								* (1 - 2 * scramble[even]);
+						value[odd] = signI * raw[swap == 0 ? odd : even]
+								* (1 - 2 * scramble[odd]);
+					}
+				}
+		return result;
+	}
+
+	private static boolean supportsTransportBlock(int tbs, boolean v2) {
+		return v2 ? NrLdpcDecoder.supportsTransportBlockV2(tbs)
+				: NrLdpcDecoder.supportsTransportBlock(tbs);
+	}
+
+	private static NrLdpcDecoder.Result decodeLdpc(double[] llrs, int tbs, int rv,
+			boolean v2) {
+		return v2 ? NrLdpcDecoder.decodeV2(llrs, tbs, rv)
+				: NrLdpcDecoder.decode(llrs, tbs, rv);
 	}
 
 	private static final class DecodeAttempt {
@@ -329,7 +457,7 @@ final class NrPdschDecoder {
 		return symbol * SYMBOL_STEP + (symbol >= 7 ? 8 : 0);
 	}
 
-	private static void smoothChannel(double[][][][] channel, int rbLength) {
+	private static void smoothChannel(double[][][][] channel, int rbLength, int radius) {
 		int carriers = rbLength * 12;
 		for (int ds = 0; ds < channel.length; ds++) {
 			double[] real = new double[carriers], imaginary = new double[carriers];
@@ -339,10 +467,10 @@ final class NrPdschDecoder {
 			}
 			for (int carrier = 0; carrier < carriers; carrier++) {
 				double sumR = 0, sumI = 0, weight = 0;
-				for (int delta = -4; delta <= 4; delta++) {
+				for (int delta = -radius; delta <= radius; delta++) {
 					int neighbor = carrier + delta;
 					if (neighbor < 0 || neighbor >= carriers) continue;
-					double w = 5 - Math.abs(delta);
+					double w = radius + 1 - Math.abs(delta);
 					sumR += w * real[neighbor];
 					sumI += w * imaginary[neighbor];
 					weight += w;
@@ -391,8 +519,9 @@ final class NrPdschDecoder {
 		return false;
 	}
 
-	private static int transportBlockSize(int rb, int symbols, int dmrsSymbols, int qm, int rate) {
-		int rePerRb = Math.min(156, 12 * symbols - 12 * dmrsSymbols);
+	private static int transportBlockSize(int rb, int symbols, int dmrsSymbols,
+			int dmrsRePerRb, int qm, int rate) {
+		int rePerRb = Math.min(156, 12 * symbols - dmrsRePerRb * dmrsSymbols);
 		double nInfo = rePerRb * rb * qm * rate / 1024d;
 		if (nInfo <= 3824) {
 			int n = Math.max(3, (int)Math.floor(Math.log(nInfo) / Math.log(2)) - 6);
@@ -425,6 +554,28 @@ final class NrPdschDecoder {
 			result[1][m] = (1 - 2 * bits[2 * m + 1]) / Math.sqrt(2d);
 		}
 		return result;
+	}
+
+	private static double dmrsScore(double[][] symbol, int pci, int slot, int l,
+			int rbStart, int rbLength, int bin0) {
+		double[][] reference = dmrs(pci, slot, l, rbStart + rbLength);
+		double coherent = 0, power = 0;
+		for (int rb = 0; rb < rbLength; rb++) {
+			double sumR = 0, sumI = 0, sumPower = 0;
+			for (int p = 0; p < 6; p++) {
+				int m = (rbStart + rb) * 6 + p;
+				int bin = Math.floorMod(bin0 + (rbStart + rb) * 12 + 2 * p, FFT);
+				double yr = symbol[0][bin], yi = symbol[1][bin];
+				double rr = reference[0][m], ri = reference[1][m];
+				double hr = yr * rr + yi * ri, hi = yi * rr - yr * ri;
+				sumR += hr;
+				sumI += hi;
+				sumPower += hr * hr + hi * hi;
+			}
+			coherent += sumR * sumR + sumI * sumI;
+			power += 6 * sumPower;
+		}
+		return power <= 1e-18 ? 0 : coherent / power;
 	}
 
 	private static int[] gold(int init, int length) {

@@ -58,6 +58,7 @@ final class WifiNetworkDetailsFrame extends JFrame {
 		add(content, BorderLayout.CENTER);
 		setSize(820, 480);
 		setMinimumSize(new Dimension(680, 360));
+		PersistentWindowSize.install(this, "window.wifi.details.");
 		timer = new Timer(500, e -> refresh());
 		timer.start();
 		refresh();
@@ -120,7 +121,7 @@ final class WifiNetworkDetailsFrame extends JFrame {
 		}
 		add("Advertised channel", network.channel <= 0 ? "--" : Integer.toString(network.channel),
 				"Channel number carried in the network's management frame.");
-		add("PHY observed", network.phyText(), "Physical layers actually decoded and assigned to this BSSID.");
+		add("PHY observed", network.phyText(), "Decoded legacy modulation families: DSSS/DBPSK, CCK, or OFDM.");
 		add("Standards", network.standards, "802.11 generations advertised in management capabilities.");
 		add("Maximum advertised PHY", network.maxAdvertisedPhy,
 				"Advertised theoretical PHY capability, not measured throughput.");

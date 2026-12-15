@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-/** Streaming IEEE 802.11 DSSS long-preamble/1 Mb/s PSDU decoder. */
+/** Streaming IEEE 802.11 long-preamble DSSS (1 Mb/s) and CCK (11 Mb/s) decoder. */
 final class WifiDsssAnalyzer {
 	private static final int SYMBOL_RATE_HZ = 1_000_000;
 	private static final int CHIP_RATE_HZ = 11_000_000;
@@ -140,15 +140,30 @@ final class WifiDsssAnalyzer {
 				int signal = byteLsb(bits, header);
 				int service = byteLsb(bits, header + 8);
 				int lengthMicros = byteLsb(bits, header + 16) | byteLsb(bits, header + 24) << 8;
-				if (signal != 0x0a || lengthMicros < 32 || lengthMicros > 12_000) continue;
+				boolean cck = signal == 0x6e && (service & 8) == 0;
+				if ((signal != 0x0a && !cck) || lengthMicros < (cck ? 1 : 32)
+						|| lengthMicros > 12_000) continue;
+				if (cck && !validPlcpCrc(bits, header)) continue;
 				int payloadAt = header + 48, payloadBits = lengthMicros;
 				int requiredSymbols = payloadAt + payloadBits + 1;
+				if (cck) requiredSymbols++;
 				if (requiredSymbols > availableSymbols) return null;
 				double correlation = 0;
 				int correlationSymbols = Math.min(sfdAt + 64, metric.length);
 				for (int n = 0; n < correlationSymbols; n++) correlation += metric[n];
 				correlation /= Math.max(1, correlationSymbols);
 				if (correlation < .60d) continue;
+				if (cck) {
+					int octets = lengthMicros * 11 / 8 - (service >>> 7 & 1);
+					if (octets < 10 || octets > 4095) continue;
+					byte[] psdu = WifiCckDecoder.decode11(re, im, start, sampleRateHz, payloadAt,
+							octets, polarity);
+					if (psdu == null) continue;
+					double level = packetLevelDbfs(re, im, start,
+							Math.min(re.length, start + requiredSymbols * symbolSamples));
+					return new Decode(signal, service, psdu, WifiMacFrame.validFcs(psdu), correlation,
+							shiftHz, level, requiredSymbols);
+				}
 				if (requiredSymbols > sr.length) {
 					double[] fullR = Arrays.copyOf(sr, requiredSymbols);
 					double[] fullI = Arrays.copyOf(si, requiredSymbols);
@@ -167,6 +182,15 @@ final class WifiDsssAnalyzer {
 			}
 		}
 		return null;
+	}
+
+	private static boolean validPlcpCrc(int[] bits, int header) {
+		int crc = 0xffff;
+		for (int n = 0; n < 32; n++) {
+			int feedback = (crc ^ bits[header + n]) & 1;
+			crc = (crc >>> 1) ^ (feedback != 0 ? 0x8408 : 0);
+		}
+		return (crc ^ 0xffff) == (byteLsb(bits, header + 32) | byteLsb(bits, header + 40) << 8);
 	}
 
 	private static double packetLevelDbfs(float[] re, float[] im, int start, int end) {
@@ -248,7 +272,8 @@ final class WifiDsssAnalyzer {
 			if (!fcsValid) quality = Math.min(quality, 54d);
 			String state = fcsValid ? "Wi-Fi DSSS frame decoded"
 					: "Wi-Fi DSSS PLCP decoded; bad MAC FCS";
-			return new Result(true, fcsValid, state, quality, correlation, cfoHz, levelDbfs, "1 Mb/s",
+			return new Result(true, fcsValid, state, quality, correlation, cfoHz, levelDbfs,
+					signal == 0x6e ? "11 Mb/s" : "1 Mb/s",
 					psdu.length, mac, detected, decoded, System.currentTimeMillis());
 		}
 	}

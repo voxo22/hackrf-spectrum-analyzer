@@ -58,6 +58,7 @@ final class TetraCellDetailsFrame extends JFrame {
 		add(tabs, BorderLayout.CENTER);
 		setSize(800, 600);
 		setMinimumSize(new Dimension(720, 450));
+		PersistentWindowSize.install(this, "window.tetra.details.");
 	}
 
 	void refresh(TetraDecoderCore.Result result) {

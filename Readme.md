@@ -78,3 +78,9 @@ Make sure HackRF is using at least the minimum firmware version (see above)
 
 ### License:
 GPL v3
+
+NR 5G v2 uses an acquisition/work-queue design adapted from OnAir.
+
+Based on OnAir by Kristijonas Adomaitis - https://on-air.dev
+
+OnAir contributors: https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md

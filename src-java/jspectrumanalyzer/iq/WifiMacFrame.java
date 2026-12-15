@@ -74,11 +74,12 @@ final class WifiMacFrame {
 		int channel = 0, beaconInterval = 0, stationCount = -1;
 		long timestamp = -1L;
 		double utilization = Double.NaN;
-		boolean privacy = false, rsn = false, wpa = false, ht = false, vht = false, he = false;
+		boolean privacy = false, rsn = false, wpa = false, ht = false, vht = false, he = false, eht = false;
 		boolean wpsSeen = false, wpsLocked = false;
 		String rsnAuthentication = "";
 		boolean ht40 = false, htShortGi20 = false, htShortGi40 = false;
 		boolean vht160 = false, vht8080 = false, vhtShortGi80 = false, vhtShortGi160 = false;
+		int heOperationWidth = 0, ehtOperationWidth = 0;
 		double htHighest = 0d, vhtHighest = 0d;
 		Set<String> rates = new LinkedHashSet<String>();
 		List<String> ranges = new ArrayList<String>();
@@ -143,14 +144,21 @@ final class WifiMacFrame {
 					}
 				} else if (id == 255 && size >= 1) {
 					int extension = psdu[data] & 0xff;
-					if (extension == 35 || extension == 36) he = true;
+					if (extension == 35) he = true;
+					else if (extension == 36) {
+						he = true; heOperationWidth = heOperationWidth(psdu, data, size);
+					} else if (extension == 106) {
+						eht = true; ehtOperationWidth = ehtOperationWidth(psdu, data, size);
+					} else if (extension == 108) eht = true;
 				}
 				at = data + size;
 			}
 		}
+		if (heOperationWidth > 0) currentWidth = heOperationWidth + " MHz";
+		if (ehtOperationWidth > 0) currentWidth = ehtOperationWidth + " MHz";
 		if (channel <= 0) channel = channelFromFrequency(centerFreqHz);
-		String standards = standards(centerFreqHz, rates, ht, vht, he);
-		String maxPhy = maxAdvertisedPhy(rates, ht, htHighest, vht, vhtHighest, he);
+		String standards = standards(centerFreqHz, rates, ht, vht, he, eht);
+		String maxPhy = maxAdvertisedPhy(rates, ht, htHighest, vht, vhtHighest, he, eht);
 		String capability = vht8080 ? "20/40/80/160/80+80 MHz"
 				: vht160 ? "20/40/80/160 MHz" : vht ? "20/40/80 MHz"
 				: ht40 ? "20/40 MHz" : "20 MHz";
@@ -198,7 +206,8 @@ final class WifiMacFrame {
 		return "Extension";
 	}
 
-	private static String standards(long frequencyHz, Set<String> rates, boolean ht, boolean vht, boolean he) {
+	private static String standards(long frequencyHz, Set<String> rates, boolean ht, boolean vht,
+			boolean he, boolean eht) {
 		Set<String> values = new LinkedHashSet<String>();
 		boolean dsss = hasAnyRate(rates, 1d, 2d, 5.5d, 11d);
 		boolean ofdm = hasAnyRate(rates, 6d, 9d, 12d, 18d, 24d, 36d, 48d, 54d);
@@ -206,14 +215,23 @@ final class WifiMacFrame {
 			if (dsss) values.add("b"); if (ofdm) values.add("g");
 		} else if (frequencyHz >= 4_900_000_000L && frequencyHz < 5_925_000_000L && ofdm) values.add("a");
 		if (ht) values.add("n"); if (vht) values.add("ac"); if (he) values.add("ax");
-		return values.size() == 0 ? "--" : "802.11" + join(values, "/");
+		if (eht) values.add("be");
+		if (values.size() == 0) return "--";
+		String advertised = join(values, "/");
+		if (eht) return "Wi-Fi 7 (" + advertised + ")";
+		if (he) return "Wi-Fi 6 (" + advertised + ")";
+		if (vht) return "Wi-Fi 5 (" + advertised + ")";
+		if (ht) return "Wi-Fi 4 (" + advertised + ")";
+		return "802.11" + advertised;
 	}
 
 	private static String maxAdvertisedPhy(Set<String> rates, boolean ht, double htHighest,
-			boolean vht, double vhtHighest, boolean he) {
+			boolean vht, double vhtHighest, boolean he, boolean eht) {
 		double highest = Math.max(htHighest, vhtHighest);
 		if (highest > 0d && highest < 8191d)
-			return (he ? ">= " : "") + formatRate(highest) + " Mb/s" + (he ? " (HE)" : "");
+			return (he || eht ? ">= " : "") + formatRate(highest) + " Mb/s"
+					+ (eht ? " (EHT)" : he ? " (HE)" : "");
+		if (eht) return "EHT advertised";
 		if (he) return "HE advertised";
 		if (vht) return "VHT advertised";
 		if (ht) return "HT advertised";
@@ -221,6 +239,27 @@ final class WifiMacFrame {
 		for (String rate : rates) try { legacy = Math.max(legacy, Double.parseDouble(rate)); }
 		catch (NumberFormatException ignored) { }
 		return legacy <= 0 ? "--" : formatRate(legacy) + " Mb/s";
+	}
+
+	/** Width of the optional 6 GHz Operation Information in an HE Operation element. */
+	private static int heOperationWidth(byte[] data, int at, int size) {
+		if (size < 7) return 0; // extension id, parameters (3), BSS color, basic MCS/NSS (2)
+		int parameters = data[at + 1] & 0xff | (data[at + 2] & 0xff) << 8
+				| (data[at + 3] & 0xff) << 16;
+		if ((parameters & 1 << 17) == 0) return 0;
+		int cursor = at + 7;
+		if ((parameters & 1 << 14) != 0) cursor += 3; // optional VHT operation information
+		if ((parameters & 1 << 15) != 0) cursor++; // optional co-hosted BSS field
+		if (cursor + 5 > at + size) return 0;
+		int code = data[cursor + 1] & 0x03;
+		return new int[]{20,40,80,160}[code];
+	}
+
+	/** Width of the optional Operation Information in an EHT Operation element. */
+	private static int ehtOperationWidth(byte[] data, int at, int size) {
+		if (size < 9 || (data[at + 1] & 0x01) == 0) return 0;
+		int code = data[at + 6] & 0x07;
+		return code < 5 ? new int[]{20,40,80,160,320}[code] : 0;
 	}
 
 	private static double htMcsMaximum(byte[] data, int at, int size, boolean width40, boolean shortGi) {

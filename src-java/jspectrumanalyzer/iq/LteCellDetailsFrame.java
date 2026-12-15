@@ -49,6 +49,7 @@ final class LteCellDetailsFrame extends JFrame {
 		add(SignalTesterClipboard.createDetailsHeader(getContentPane(), status),BorderLayout.NORTH);
 		add(tabs,BorderLayout.CENTER);
 		setSize(820,500);setMinimumSize(new Dimension(680,380));
+		PersistentWindowSize.install(this,"window.lte.details.");
 		timer=new Timer(500,e->refresh());timer.start();refresh();
 	}
 

@@ -52,6 +52,7 @@ final class GsmBcchDetailsFrame extends JFrame {
 		add(SignalTesterClipboard.createDetailsHeader(getContentPane(), status), BorderLayout.NORTH);
 		add(tabs, BorderLayout.CENTER);
 		setSize(820, 480); setMinimumSize(new Dimension(680, 350));
+		PersistentWindowSize.install(this, "window.gsm.details.");
 		timer = new Timer(500, e -> refresh()); timer.start();
 	}
 

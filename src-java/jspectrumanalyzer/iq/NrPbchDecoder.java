@@ -39,6 +39,15 @@ final class NrPbchDecoder {
 	private NrPbchDecoder() {}
 
 	static Decoded decode(double[][][] symbols, int pci, int iBarSsb, int centerBin) {
+		return decode(symbols, pci, iBarSsb, centerBin, false);
+	}
+
+	static Decoded decodeV2(double[][][] symbols, int pci, int iBarSsb, int centerBin) {
+		return decode(symbols, pci, iBarSsb, centerBin, true);
+	}
+
+	private static Decoded decode(double[][][] symbols, int pci, int iBarSsb, int centerBin,
+			boolean v2) {
 		if (symbols == null || symbols.length != 3 || iBarSsb < 0) return Decoded.EMPTY;
 		double[][] dmrs = dmrs(pci, iBarSsb);
 		double[] llr = new double[E];
@@ -78,9 +87,12 @@ final class NrPbchDecoder {
 		for (int swap = 0; swap < 2; swap++) {
 			for (int sign = 1; sign >= -1; sign -= 2) {
 				double[] ordered = reorderLlrs(llr, swap != 0, sign);
-				int[] message = decodeBits(ordered, pci, iBarSsb & 3);
-				if (message != null && crc24cOk(message)) {
-					return new Decoded(true, evm, parseMib(message, pci, iBarSsb));
+				int[] indices = v2 && iBarSsb >= 4 ? new int[] {iBarSsb, iBarSsb & 3}
+						: new int[] {iBarSsb & 3};
+				for (int index : indices) {
+					int[] message = decodeBits(ordered, pci, index);
+					if (message != null && crc24cOk(message))
+						return new Decoded(true, evm, parseMib(message, pci, iBarSsb));
 				}
 			}
 		}
@@ -128,8 +140,8 @@ final class NrPbchDecoder {
 	}
 
 	private static int[] decodeBits(double[] llr, int pci, int ssbIndex) {
-		int[] scramble = gold(pci, (ssbIndex & 3) * E + E);
-		int offset = (ssbIndex & 3) * E;
+		int[] scramble = gold(pci, ssbIndex * E + E);
+		int offset = ssbIndex * E;
 		double[] rateMatched = new double[E];
 		for (int i = 0; i < E; i++) rateMatched[i] = llr[i] * (1 - 2 * scramble[offset + i]);
 
@@ -217,8 +229,9 @@ final class NrPbchDecoder {
 		int pdcch = read(payload, at, 8); at += 8;
 		boolean barred = payload[at++] == 0;
 		boolean reselection = payload[at++] == 0;
+		boolean halfFrame = a[PAYLOAD_G[10]] != 0;
 		return new NrSignalAnalyzer.MibData(true, sfn, scs, kSsb, dmrsPosition, pdcch,
-				barred, reselection);
+				halfFrame, barred, reselection);
 	}
 
 	private static int read(int[] bits, int offset, int length) {

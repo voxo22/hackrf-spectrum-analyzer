@@ -50,6 +50,7 @@ final class UmtsPagingStatsFrame extends JFrame {
 		add(tabs, BorderLayout.CENTER);
 		setSize(1080, 480);
 		setMinimumSize(new Dimension(780, 350));
+		PersistentWindowSize.install(this, "window.umts.paging.");
 		timer = new Timer(500, e -> refresh());
 		timer.start();
 		refresh();

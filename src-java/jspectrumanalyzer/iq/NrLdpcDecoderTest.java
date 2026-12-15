@@ -17,10 +17,49 @@ final class NrLdpcDecoderTest {
 		checkProfile(928, 96, 3024, 3, "BG2_96", false);
 		checkProfile(1032, 112, 1536, 0, "BG2_112", false);
 		checkProfile(1032, 112, 8640, 0, "BG2_112", true);
+		checkProfileV2(1224, 128, 1824, 0, "BG2_32", false);
+		checkProfileV2(208, 28, 1800, 0, "BG2_112", false);
+		checkProfileV2(552, 64, 4200, 0, "BG2_32", false);
+		checkProfileV2(704, 72, 5400, 0, "BG2_72", false);
+		checkProfileV2(856, 88, 6720, 0, "BG2_88", false);
+		checkProfileV2(984, 104, 7800, 0, "SET_6", false);
+		checkProfileV2(1120, 120, 9000, 0, "SET_7", false);
+		checkSrsranBg2ReferenceVector();
+	}
+
+	private static void checkSrsranBg2ReferenceVector() throws Exception {
+		String message = "00111111110---------";
+		String codeword = "1111110---------110000001111001111001100001111111111000000000011000011000011111100000011111111000011";
+		int z = 2;
+		int[] variables = new int[52 * z];
+		for (int i = 0; i < message.length(); i++)
+			variables[i] = message.charAt(i) == '1' ? 1 : 0;
+		for (int i = 0; i < codeword.length(); i++)
+			variables[2 * z + i] = codeword.charAt(i) == '1' ? 1 : 0;
+		int errors = 0;
+		for (int[] row : graph("BG2_32")) for (int i = 0; i < z; i++) {
+			int parity = 0;
+			for (int edge = 0; edge < row.length / 2; edge++)
+				parity ^= variables[row[2 * edge] * z
+						+ (i + row[2 * edge + 1]) % z];
+			errors += parity;
+		}
+		if (errors != 0) throw new AssertionError("srsRAN BG2 reference syndrome " + errors);
+		System.out.println("srsRAN BG2 reference vector OK");
 	}
 
 	private static void checkProfile(int transportBlockBits, int z, int e, int rv, String graphName,
 			boolean noisyCheck) throws Exception {
+		checkProfile(transportBlockBits, z, e, rv, graphName, noisyCheck, false);
+	}
+
+	private static void checkProfileV2(int transportBlockBits, int z, int e, int rv,
+			String graphName, boolean noisyCheck) throws Exception {
+		checkProfile(transportBlockBits, z, e, rv, graphName, noisyCheck, true);
+	}
+
+	private static void checkProfile(int transportBlockBits, int z, int e, int rv, String graphName,
+			boolean noisyCheck, boolean v2) throws Exception {
 		int b = transportBlockBits + 16;
 		int[] block = new int[10 * z];
 		Random random = new Random(0x5a17b1L + transportBlockBits);
@@ -30,10 +69,11 @@ final class NrLdpcDecoderTest {
 
 		int[][] graph = graph(graphName);
 		int[] codeword = encodeBg2(block, graph, z,
-				!"BG2_112".equals(graphName));
+				!"BG2_112".equals(graphName) && !"SET_7".equals(graphName));
 		double[] llrs = rateMatch(codeword, b - 2 * z, 8 * z, e,
 				new int[] { 0, 13, 25, 43 }[rv] * z);
-		NrLdpcDecoder.Result decoded = NrLdpcDecoder.decode(llrs, transportBlockBits, rv);
+		NrLdpcDecoder.Result decoded = v2 ? NrLdpcDecoder.decodeV2(llrs, transportBlockBits, rv)
+				: NrLdpcDecoder.decode(llrs, transportBlockBits, rv);
 		if (!decoded.crcOk) throw new AssertionError("LDPC CRC failed after " + decoded.iterations + " iterations");
 		byte[] expected = bytes(block, transportBlockBits);
 		if (!Arrays.equals(expected, decoded.payload)) throw new AssertionError("Decoded payload differs");
@@ -44,14 +84,17 @@ final class NrLdpcDecoderTest {
 		double[] noisy = llrs.clone();
 		Random noise = new Random(0x38_212L);
 		for (int i = 0; i < noisy.length; i++) if (noise.nextDouble() < 0.03) noisy[i] = -noisy[i];
-		NrLdpcDecoder.Result corrected = NrLdpcDecoder.decode(noisy, transportBlockBits, rv);
+		NrLdpcDecoder.Result corrected = v2
+				? NrLdpcDecoder.decodeV2(noisy, transportBlockBits, rv)
+				: NrLdpcDecoder.decode(noisy, transportBlockBits, rv);
 		if (!corrected.crcOk) throw new AssertionError("LDPC failed to correct 3% hard errors");
 		System.out.println("BG2 Zc=" + z + " corrected 3% hard errors in "
 				+ corrected.iterations + " iteration(s)");
 	}
 
 	private static int[][] graph(String name) throws Exception {
-		Field field = NrLdpcDecoder.class.getDeclaredField(name);
+		Field field = (name.startsWith("SET_") ? NrV2LdpcGraphs.class : NrLdpcDecoder.class)
+				.getDeclaredField(name);
 		field.setAccessible(true);
 		return (int[][])field.get(null);
 	}

@@ -38,7 +38,9 @@ final class LtePagingStatsFrame extends JFrame {
 		status.setForeground(Color.WHITE);status.setBorder(new EmptyBorder(8,10,8,10));
 		JTabbedPane tabs=new JTabbedPane();tabs.addTab("OBSERVATIONS",tablePanel(eventModel,"lte.paging.observations.table."));tabs.addTab("COUNTRY / OPERATOR SUMMARY",tablePanel(summaryModel,"lte.paging.summary.table."));
 		add(SignalTesterClipboard.createDetailsHeader(getContentPane(),status),BorderLayout.NORTH);add(tabs,BorderLayout.CENTER);
-		setSize(1120,480);setMinimumSize(new Dimension(820,350));timer=new Timer(500,e->refresh());timer.start();refresh();
+		setSize(1120,480);setMinimumSize(new Dimension(820,350));
+		PersistentWindowSize.install(this,"window.lte.paging.");
+		timer=new Timer(500,e->refresh());timer.start();refresh();
 	}
 	@Override public void dispose(){timer.stop();tableLayouts.saveAndStop();super.dispose();}
 

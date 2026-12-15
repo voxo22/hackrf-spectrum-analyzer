@@ -55,6 +55,7 @@ final class NrCellDetailsFrame extends JFrame {
 		add(tabs, BorderLayout.CENTER);
 		setSize(850, 520);
 		setMinimumSize(new Dimension(700, 400));
+		PersistentWindowSize.install(this, "window.nr.details.");
 		timer = new Timer(500, e -> refresh());
 		timer.start();
 		refresh();

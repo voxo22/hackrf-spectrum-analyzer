@@ -105,6 +105,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	private final boolean rdsMode;
 	private final boolean lteMode;
 	private final boolean nrMode;
+	private final boolean nrV2Mode;
 	private final boolean umtsMode;
 	private final boolean wifiMode;
 	private final boolean bluetoothMode;
@@ -119,6 +120,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	private final RdsSignalAnalyzer rdsAnalyzer = new RdsSignalAnalyzer();
 	private final LteSignalAnalyzer lteAnalyzer = new LteSignalAnalyzer();
 	private final NrSignalAnalyzer nrAnalyzer = new NrSignalAnalyzer();
+	private final NrV2SignalAnalyzer nrV2Analyzer = new NrV2SignalAnalyzer();
 	private final UmtsSignalAnalyzer umtsAnalyzer = new UmtsSignalAnalyzer();
 	private final WifiSignalAnalyzer wifiAnalyzer = new WifiSignalAnalyzer();
 	private final WifiDsssAnalyzer wifiDsssAnalyzer = new WifiDsssAnalyzer();
@@ -178,6 +180,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	private volatile LteSignalAnalyzer.Result latestLteResult;
 	private volatile boolean nrAnalysisRunning;
 	private volatile NrSignalAnalyzer.Result latestNrResult;
+	private volatile NrV2SignalAnalyzer.Batch latestNrV2Batch;
 	private volatile boolean umtsAnalysisRunning;
 	private volatile UmtsSignalAnalyzer.Result latestUmtsResult;
 	private final Map<Integer,LteSignalAnalyzer.Candidate> lteCells=new LinkedHashMap<Integer,LteSignalAnalyzer.Candidate>();
@@ -233,6 +236,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	private int nrHistoryLength;
 	private int nrHistoryWritePosition;
 	private int nrHistorySampleRateHz;
+	private long nrHistoryCenterHz = Long.MIN_VALUE;
 	private int nr30MibWindowCursor;
 
 	SignalQualityTesterFrame(String mode, Runnable closedCallback) {
@@ -250,7 +254,9 @@ final class SignalQualityTesterFrame extends JFrame {
 		gsmMode = mode.startsWith("GSM");
 		rdsMode = mode.startsWith("FM RDS");
 		lteMode = mode.startsWith("LTE");
+		nrV2Mode = mode.startsWith("NR 5G v2") || mode.startsWith("5G NR v2");
 		nrMode = mode.startsWith("5G NR") || mode.startsWith("NR");
+		nrCellTablePanel.setV2Mode(nrV2Mode);
 		umtsMode = mode.startsWith("UMTS") || mode.startsWith("WCDMA");
 		wifiMode = mode.startsWith("Wi-Fi");
 		bluetoothMode = mode.startsWith("Bluetooth");
@@ -278,6 +284,8 @@ final class SignalQualityTesterFrame extends JFrame {
 		}
 		if (nrMode) {
 			latestNrResult = NrSignalAnalyzer.Result.empty("collecting 5G NR IQ");
+			if (nrV2Mode) latestNrV2Batch = NrV2SignalAnalyzer.Batch.empty(
+					"collecting 80 ms NR v2 IQ block");
 			prepareParameterLabel(nrParameterLabel);
 			nrParameterLabel.setFont(nrParameterLabel.getFont().deriveFont(12f));
 		}
@@ -480,9 +488,11 @@ final class SignalQualityTesterFrame extends JFrame {
 		add(header, BorderLayout.NORTH);
 		add(plots, BorderLayout.CENTER);
 		add(footer, BorderLayout.SOUTH);
-		setSize(gpsMode ? 1050 : bluetoothMode ? 900 : dvbt2Mode || ism868Mode || tetraMode ? 1100 : lteMode ? 900 : 760,
+		setSize(gpsMode ? 1050 : bluetoothMode || wifiMode ? 900 : dvbt2Mode || ism868Mode || tetraMode ? 1100 : lteMode ? 900 : 760,
 				dvbt2Mode ? 650 : bluetoothMode ? 680 : gpsMode ? 665 : ism868Mode ? 560 : dabMode || wifiMode || lteMode ? 570 : nrMode || umtsMode ? 500 : tetraMode ? 520
 						: gsmMode || rdsMode ? 445 : 420);
+		PersistentWindowSize.install(this, "window.signal."
+				+ mode.trim().toLowerCase(Locale.US).replaceAll("[^a-z0-9]+", "-") + ".");
 
 		repaintTimer = new Timer(100, e -> updateView());
 		repaintTimer.start();
@@ -566,6 +576,7 @@ final class SignalQualityTesterFrame extends JFrame {
 			tetraPid209Frame.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
 			tetraPid209Frame.setContentPane(tetraPid209BoardTablePanel);
 			tetraPid209Frame.setSize(1500, 650);
+			PersistentWindowSize.install(tetraPid209Frame, "window.tetra.pid209.");
 		}
 		showAnalyzerChildWindow(tetraPid209Frame);
 	}
@@ -883,7 +894,7 @@ final class SignalQualityTesterFrame extends JFrame {
 		}
 		if (dvbtMode) offerDvbtTpsCapture(sampleRateHz, iqData, evenLength);
 		if (dvbt2Mode) offerDvbt2SignallingCapture(sampleRateHz, iqData, evenLength);
-		if (nrMode) appendNrHistory(iqData, evenLength, sampleRateHz);
+		if (nrMode) appendNrHistory(centerFreqHz, iqData, evenLength, sampleRateHz);
 		if (ism868Mode) appendIsm868History(centerFreqHz, sampleRateHz, iqData, evenLength);
 		byte[] dabAnalysisData = iqData;
 		int dabAnalysisLength = evenLength;
@@ -955,7 +966,10 @@ final class SignalQualityTesterFrame extends JFrame {
 		RdsSignalAnalyzer.Result rdsResult = rdsMode ? latestRdsResult : null;
 		if (lteMode) scheduleLteAnalysis(dabAnalysisData, dabAnalysisLength, sampleRateHz);
 		LteSignalAnalyzer.Result lteResult = lteMode ? latestLteResult : null;
-		if (nrMode) scheduleNrAnalysis(sampleRateHz, centerFreqHz);
+		if (nrMode) {
+			if (nrV2Mode) scheduleNrV2Analysis(sampleRateHz, centerFreqHz);
+			else scheduleNrAnalysis(sampleRateHz, centerFreqHz);
+		}
 		NrSignalAnalyzer.Result nrResult = nrMode ? latestNrResult : null;
 		if (umtsMode) scheduleUmtsAnalysis(dabAnalysisData, dabAnalysisLength, sampleRateHz);
 		UmtsSignalAnalyzer.Result umtsResult = umtsMode ? latestUmtsResult : null;
@@ -1027,6 +1041,34 @@ final class SignalQualityTesterFrame extends JFrame {
 			}
 			finally { nrAnalysisRunning = false; }
 		}, "5G NR SSB cell search");
+		worker.setDaemon(true);
+		worker.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
+		worker.start();
+	}
+
+	private synchronized void scheduleNrV2Analysis(int sampleRateHz, long centerFreqHz) {
+		/* Four SSB periods allow weak PSS energy to accumulate in discovery. */
+		int windowBytes = Math.max(262_144, sampleRateHz * 16 / 100) & ~1;
+		if (nrAnalysisRunning || nrHistoryLength < windowBytes) return;
+		/* Keep fast acquisition, but once a PCI is visible give the SI worker
+		 * the entire available 200 ms history rather than just the SSB window. */
+		int contextBytes = Math.min(nrHistory.length,
+				Math.max(windowBytes, sampleRateHz * 4 / 10)) & ~1;
+		int captureBytes = latestNrV2Batch != null && !latestNrV2Batch.cells.isEmpty()
+				&& nrHistoryLength >= contextBytes ? contextBytes : windowBytes;
+		final byte[] capture = new byte[captureBytes];
+		copyNrHistoryWindow(capture, 0);
+		nrAnalysisRunning = true;
+		Thread worker = new Thread(() -> {
+			try {
+				NrV2SignalAnalyzer.Batch batch = nrV2Analyzer.analyze(capture, capture.length,
+						sampleRateHz, centerFreqHz);
+				latestNrV2Batch = batch;
+				latestNrResult = batch.primary();
+			} finally {
+				nrAnalysisRunning = false;
+			}
+		}, "5G NR v2 multi-cell search");
 		worker.setDaemon(true);
 		worker.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
 		worker.start();
@@ -1165,12 +1207,15 @@ final class SignalQualityTesterFrame extends JFrame {
 		worker.start();
 	}
 
-	private synchronized void appendNrHistory(byte[] iqData, int length, int sampleRateHz) {
+	private synchronized void appendNrHistory(long centerFreqHz, byte[] iqData, int length,
+			int sampleRateHz) {
 		if (nrHistory == null) nrHistory = new byte[NR_HISTORY_BYTES];
-		if (sampleRateHz != nrHistorySampleRateHz) {
+		if (sampleRateHz != nrHistorySampleRateHz || centerFreqHz != nrHistoryCenterHz) {
 			nrHistoryLength = 0;
 			nrHistoryWritePosition = 0;
 			nrHistorySampleRateHz = sampleRateHz;
+			nrHistoryCenterHz = centerFreqHz;
+			if (nrV2Mode) nrV2Analyzer.reset();
 		}
 		int copyLength = Math.min(length, nrHistory.length) & ~1;
 		if (copyLength <= 0) return;
@@ -1209,6 +1254,18 @@ final class SignalQualityTesterFrame extends JFrame {
 		NrSignalAnalyzer.LoadData load = current.load.valid ? current.load : previous.load;
 		return mib == current.mib && sib1 == current.sib1 && load == current.load
 				? current : current.withMeasurements(mib, sib1, load);
+	}
+
+	private void observeNrCell(NrSignalAnalyzer.Result cell) {
+		if (cell == null || cell.pci < 0) return;
+		if (cell.load.valid) {
+			Double previousLoad = nrLoadPercent.get(cell.pci);
+			nrLoadPercent.put(cell.pci, previousLoad == null ? cell.load.percent
+					: previousLoad * .7d + cell.load.percent * .3d);
+		}
+		NrSignalAnalyzer.Result previous = nrCells.get(cell.pci);
+		NrSignalAnalyzer.Result merged = mergeNrMeasurements(cell, previous);
+		nrCells.put(merged.pci, merged);
 	}
 
 	private static boolean betterNrResult(NrSignalAnalyzer.Result candidate,
@@ -2166,35 +2223,33 @@ final class SignalQualityTesterFrame extends JFrame {
 			lteParameterLabel.setText(parameterTable("LTE CELL ACQUISITION / SESSION STATUS",details,lte.state));
 		} else if (nrMode && active.nrResult != null) {
 			NrSignalAnalyzer.Result nr = active.nrResult;
-			if (nr.pci >= 0) {
-				if (nr.load.valid) {
-					Double previousLoad = nrLoadPercent.get(nr.pci);
-					nrLoadPercent.put(nr.pci, previousLoad == null ? nr.load.percent
-							: previousLoad * .7d + nr.load.percent * .3d);
-				}
-				NrSignalAnalyzer.Result previous = nrCells.get(nr.pci);
-				if (previous != null) {
-					NrSignalAnalyzer.MibData mib = nr.mib.valid ? nr.mib : previous.mib;
-					NrSignalAnalyzer.Sib1Data sib1 = nr.sib1.valid ? nr.sib1 : previous.sib1;
-					NrSignalAnalyzer.LoadData load = nr.load.valid ? nr.load : previous.load;
-					if (mib != nr.mib || sib1 != nr.sib1 || load != nr.load)
-						nr = nr.withMeasurements(mib, sib1, load);
-				}
-				nrCells.put(nr.pci, nr);
-			}
+			NrV2SignalAnalyzer.Batch v2 = nrV2Mode ? latestNrV2Batch : null;
+			if (v2 != null) for (NrSignalAnalyzer.Result cell : v2.cells) observeNrCell(cell);
+			else observeNrCell(nr);
 			nrCellTablePanel.updateCells(nrCells.values(), active.centerFreqHz);
-			detailLabel.setText(String.format(Locale.US, "%s   PSS %.1f%%   detected cells %d",
-					nr.state, nr.pssCorrelation * 100d, nrCells.size()));
+			String acquisitionState = v2 == null ? nr.state : v2.state;
+			detailLabel.setText(v2 == null
+					? String.format(Locale.US, "%s   PSS %.1f%%   detected cells %d",
+							nr.state, nr.pssCorrelation * 100d, nrCells.size())
+					: String.format(Locale.US, "%s   session cells %d   %.0f ms",
+							v2.state, nrCells.size(), v2.elapsedMs));
 			String details = String.format(Locale.US,
-					"Acquisition|%s\nDetected cells|%d\nCurrent PCI|%s\nPSS / SSS / PBCH DM-RS|%.1f %% / %.1f %% / %s\nMIB / SIB1|%s / %s\nIQ orientation|%s",
-					nr.state, nrCells.size(), nr.pci >= 0 ? Integer.toString(nr.pci) : "searching",
+					"Acquisition|%s\nDetected cells|%d\nCurrent PCI|%s\nPSS / SSS / PBCH DM-RS|%.1f %% / %.1f %% / %s\nMIB / SIB1|%s / %s\nIQ orientation|%s%s",
+					acquisitionState, nrCells.size(), nr.pci >= 0 ? Integer.toString(nr.pci) : "searching",
 					nr.pssCorrelation * 100d, nr.sssCorrelation * 100d,
 					nr.dmrsConfirmed ? String.format(Locale.US, "%.1f %%", nr.dmrsCorrelation * 100d) : "searching",
 					nr.mib.valid ? "decoded" : "waiting", nr.sib1.valid ? "decoded"
+							: nr.pdcch.dci.valid ? "DCI found"
 							: nr.mib.valid && !nr.mib.hasType0PdcchCss() ? "not broadcast" : "waiting",
-					nr.iqOrientation > 0 ? "normal" : nr.iqOrientation < 0 ? "conjugated" : "searching");
-			if(nr.pci>=0)details+="\n"+nrDecodeBreadcrumb(nr);
-			nrParameterLabel.setText(parameterTable("NR CELL ACQUISITION / SESSION STATUS", details, nr.state));
+					nr.iqOrientation > 0 ? "normal" : nr.iqOrientation < 0 ? "conjugated" : "searching",
+					v2 == null ? "" : String.format(Locale.US,
+							"\nV2 work unit|20 ms discovery / 80 ms refinement + SI\nSSB spacing searched|%s\nAcquisition candidates|%d\nProcessing time|%.1f ms",
+							v2.searchedScsKhz == 0 ? "15 + 30 kHz" : v2.searchedScsKhz + " kHz",
+							v2.acquisitionCandidates, v2.elapsedMs));
+		if(nr.pci>=0)details+="\n"+nrDecodeBreadcrumb(nr, nrV2Mode);
+			nrParameterLabel.setText(parameterTable(nrV2Mode
+					? "NR 5G V2 MULTI-CELL ACQUISITION" : "NR CELL ACQUISITION / SESSION STATUS",
+					details, acquisitionState));
 		} else if (umtsMode && active.umtsResult != null) {
 			UmtsSignalAnalyzer.Result umts = active.umtsResult;
 			/* Also discard candidates admitted by an older acquisition pass so a
@@ -2610,7 +2665,7 @@ final class SignalQualityTesterFrame extends JFrame {
 				+", turbo "+transport.iterations+" it";
 	}
 
-	private static String nrDecodeBreadcrumb(NrSignalAnalyzer.Result nr) {
+	private static String nrDecodeBreadcrumb(NrSignalAnalyzer.Result nr, boolean v2) {
 		StringBuilder out=new StringBuilder();
 		NrPdcchDecoder.Survey pdcch=nr.pdcch;
 		out.append("Selected PCI|").append(nr.pci);
@@ -2626,7 +2681,9 @@ final class SignalQualityTesterFrame extends JFrame {
 						+String.format(Locale.US,"%02X",nr.mib.pdcchConfigSib1)
 				: "waiting");
 		out.append("\nCORESET0|").append(pdcch.slot>=0
-				? String.format(Locale.US,"OK, %d RB x %d sym, slot %d, %.1f %%",
+				? String.format(Locale.US, v2 && !pdcch.dci.valid
+						? "measured, %d RB x %d sym, slot %d, DM-RS %.1f %%"
+						: "OK, %d RB x %d sym, slot %d, %.1f %%",
 						pdcch.coresetRb,pdcch.coresetDuration,pdcch.slot,pdcch.correlation*100d)
 				: nr.mib.valid && !nr.mib.hasType0PdcchCss()
 						? "not present (MIB kSSB="+nr.mib.ssbSubcarrierOffset+")"
@@ -2639,11 +2696,12 @@ final class SignalQualityTesterFrame extends JFrame {
 				? String.format(Locale.US,"OK, EVM %.1f %%, RE %d",pdsch.evm*100d,pdsch.dataResourceElements)
 				: pdcch.dci.valid ? "waiting" : "waiting for DCI");
 		out.append("\nSIB1 LDPC / CRC|").append(noSib1?"not applicable":pdsch.demodulated
-				? nrLdpcSummary(pdsch)
+				? nrLdpcSummary(pdsch, v2)
 				: "waiting");
 		out.append("\nSIB1 ASN.1|").append(noSib1?"not broadcast on this SSB":nr.sib1.valid
 				? "OK, PLMN "+String.join(", ",nr.sib1.plmns)
-				: pdsch.transportBlock.crcOk ? "decode failed" : "waiting");
+				: pdsch.transportBlock.crcOk ? "decode failed" + (v2 ? ": "
+						+ NrSib1Decoder.diagnostic(pdsch.transportBlock.payload) : "") : "waiting");
 		return out.toString();
 	}
 
@@ -2654,8 +2712,9 @@ final class SignalQualityTesterFrame extends JFrame {
 				+", MCS "+dci.mcs+", RV "+dci.rv;
 	}
 
-	private static String nrLdpcSummary(NrPdschDecoder.Decoded pdsch) {
-		if(!NrLdpcDecoder.supportsTransportBlock(pdsch.transportBlockBits))
+	private static String nrLdpcSummary(NrPdschDecoder.Decoded pdsch, boolean v2) {
+		if(!(v2 ? NrLdpcDecoder.supportsTransportBlockV2(pdsch.transportBlockBits)
+				: NrLdpcDecoder.supportsTransportBlock(pdsch.transportBlockBits)))
 			return String.format(Locale.US,"unsupported TBS %d b, LDPC skipped",
 					pdsch.transportBlockBits);
 		return String.format(Locale.US,"%s, TBS %d b, %d it, syndrome %d",
