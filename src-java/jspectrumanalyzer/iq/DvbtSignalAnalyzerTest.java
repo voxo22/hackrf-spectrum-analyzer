@@ -20,7 +20,7 @@ public final class DvbtSignalAnalyzerTest {
 		System.out.println("DVB-T analyzer tests passed");
 	}
 
-	private static byte[] create2k64QamSignal() {
+	static byte[] create2k64QamSignal() {
 		final int size = 2048, guard = 256, active = 1705, symbols = 82;
 		double[] outputI = new double[(size + guard) * symbols];
 		double[] outputQ = new double[outputI.length];

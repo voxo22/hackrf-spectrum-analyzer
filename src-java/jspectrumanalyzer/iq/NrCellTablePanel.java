@@ -26,7 +26,7 @@ final class NrCellTablePanel extends JPanel {
 	private static final String WAIT = "wait...";
 	private static final String[] COLUMNS = {
 			"PCI", "PLMN", "Country", "Operator / network", "TAC", "NCI", "BW", "Band",
-			"Air load", "SSB", "iSSB", "PSS", "SSS", "DM-RS", "CFO", "MIB", "SIB1"
+			"Air load", "SSB", "iSSB", "PSS", "SSS", "DM-RS", "CFO", "MIB", "SIB1", "RSSI"
 	};
 	private final DefaultTableModel model = new DefaultTableModel(COLUMNS, 0) {
 		@Override public boolean isCellEditable(int row, int column) { return false; }
@@ -55,7 +55,7 @@ final class NrCellTablePanel extends JPanel {
 		header.setForeground(Color.WHITE);
 		header.setBorder(BorderFactory.createMatteBorder(0, 0, 1, 1, new Color(0x555555)));
 		table.getTableHeader().setDefaultRenderer(header);
-		int[] widths = { 46, 90, 95, 165, 62, 92, 62, 52, 72, 92, 48, 62, 62, 68, 72, 48, 48 };
+		int[] widths = { 46, 90, 95, 165, 62, 92, 62, 52, 72, 92, 48, 62, 62, 68, 72, 48, 48, 90 };
 		for (int index = 0; index < widths.length; index++) {
 			table.getColumnModel().getColumn(index).setPreferredWidth(widths[index]);
 		}
@@ -120,7 +120,8 @@ final class NrCellTablePanel extends JPanel {
 					cell.sib1.valid ? "decoded"
 							: cell.pdcch.dci.valid ? "DCI found"
 							: cell.mib.valid && cell.mib.hasType0PdcchCss()
-									? "scheduled" : sib1Unavailable
+									? "scheduled" : sib1Unavailable,
+					Double.isNaN(cell.levelDbfs) ? WAIT : String.format(Locale.US, "%.1f dBFS", cell.levelDbfs)
 			});
 		}
 		if (model.getRowCount() > 0) {

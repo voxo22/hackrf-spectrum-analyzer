@@ -2,6 +2,7 @@ package jspectrumanalyzer.iq;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.FlowLayout;
@@ -24,9 +25,16 @@ import javax.swing.JButton;
 import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTable;
+import javax.swing.JTextArea;
+import javax.swing.JOptionPane;
 import javax.swing.SwingConstants;
 import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
+import javax.swing.table.DefaultTableModel;
+import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.table.TableCellRenderer;
 
 final class SignalQualityTesterFrame extends JFrame {
 	static final String GNSS_MODE = "GNSS L1";
@@ -66,6 +74,23 @@ final class SignalQualityTesterFrame extends JFrame {
 	private final ScatterPanel scatterPanel = new ScatterPanel();
 	private final SpectrumPanel spectrumPanel = new SpectrumPanel();
 	private final DabConstellationPanel dabConstellationPanel = new DabConstellationPanel();
+	private final DvbtPilotPanel dvbtPilotPanel = new DvbtPilotPanel();
+	private final JLabel dvbtMuxParameters = new JLabel("Waiting for DVB-T signal...");
+	private final DefaultTableModel dvbt2ParameterModel = new DefaultTableModel(new Object[]{"Parameter 1", "Parameter 2", "Parameter 3", "Parameter 4"}, 0) {
+		@Override public boolean isCellEditable(int row, int column) { return false; }
+	};
+	private final JTable dvbt2ParameterTable = new JTable(dvbt2ParameterModel) {
+		@Override public String getToolTipText(java.awt.event.MouseEvent event) {
+			int row=rowAtPoint(event.getPoint()),column=columnAtPoint(event.getPoint());
+			return row<0||column<0?null:String.valueOf(getValueAt(row,column));
+		}
+	};
+	private String dvbt2ParameterSignature = "";
+	private Dvbt2P2Decoder.Result dvbt2DisplayedParameters;
+	private String dvbt2DisplayedState;
+	private volatile Dvbt2Receiver dvbt2Receiver;
+	private final Dvbt2Plot[] dvbt2Plots={new Dvbt2Plot("P1 carriers"),new Dvbt2Plot("L1-post constellation"),new Dvbt2Plot("PLP cells, equalized")};
+	private static final String[] DVBT2_PARAMETERS={"Status","Profile / preamble","FFT size","Guard interval (GI)","Carrier mode","PAPR reduction","Pilot pattern","FEF present","DVB-T2 version","Base/Lite flag","L1-post constellation","L1 code rate","L1 FEC type","T2 system ID","T2 frames per superframe","Data symbols per frame","Constellation","Code rate","Rotated constellation","Maximum FEC blocks","Frame interval","Time interleaving length","PLP mode"};
 	private final Dvbt2P2Panel dvbt2P2Panel = new Dvbt2P2Panel();
 	private final QualityPanel qualityPanel = new QualityPanel();
 	private final DabLockPanel dabLockPanel = new DabLockPanel();
@@ -112,7 +137,12 @@ final class SignalQualityTesterFrame extends JFrame {
 	private final boolean ism868Mode;
 	private final boolean gpsMode;
 	private final LongSupplier captureTimeMillisSupplier;
-	private final DvbtSignalAnalyzer dvbtAnalyzer = new DvbtSignalAnalyzer();
+	private DvbtOfdmAnalyzer dvbtOfdmAnalyzer = new DvbtOfdmAnalyzer();
+	private volatile DvbtSignalAnalyzer.Result latestDvbtOfdmResult;
+	private volatile boolean dvbtOfdmAnalysisRunning;
+	private long dvbtOfdmCenterHz = Long.MIN_VALUE;
+	private int dvbtOfdmSampleRateHz;
+	private int dvbtOfdmGeneration;
 	private DabFicDecoder dabFicDecoder = new DabFicDecoder();
 	private final Dvbt2SignalAnalyzer dvbt2Analyzer = new Dvbt2SignalAnalyzer();
 	private final GsmSignalAnalyzer gsmAnalyzer = new GsmSignalAnalyzer();
@@ -152,6 +182,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	private final ArrayDeque<WifiChunk> wifiQueue = new ArrayDeque<WifiChunk>();
 	private final ArrayDeque<WifiChunk> wifiDsssQueue = new ArrayDeque<WifiChunk>();
 	private int wifiQueuedBytes;
+	private boolean wifiInputDropped;
 	private int wifiDsssQueuedBytes;
 	private volatile boolean wifiDsssBandActive;
 	private volatile boolean wifiWorkerClosed;
@@ -247,7 +278,9 @@ final class SignalQualityTesterFrame extends JFrame {
 		setAlwaysOnTop(true);
 		dabMode = "DAB".equals(mode);
 		dvbtMode = "DVB-T".equals(mode);
-		dvbt2Mode = mode.startsWith("DVB-T2");
+		dabConstellationPanel.dvbtOfdmMode = dvbtMode;
+		dvbt2Mode = "DVB-T2".equals(mode);
+		dabLockPanel.syncOnly=dvbt2Mode;
 		gsmMode = mode.startsWith("GSM");
 		rdsMode = mode.startsWith("FM RDS");
 		lteMode = mode.startsWith("LTE");
@@ -313,7 +346,6 @@ final class SignalQualityTesterFrame extends JFrame {
 		if (dvbtMode) dvbtTpsCapture = new byte[DVBT_TPS_CAPTURE_BYTES];
 		if (dvbt2Mode) {
 			latestDvbt2Result = Dvbt2SignalAnalyzer.Result.empty("collecting DVB-T2 IQ");
-			dvbt2SignallingCapture = new byte[DVBT2_SIGNALLING_CAPTURE_BYTES];
 			detailLabel.setFont(detailLabel.getFont().deriveFont(11f));
 			prepareParameterLabel(dvbt2PreLabel);
 			prepareParameterLabel(dvbt2PostLabel);
@@ -376,28 +408,54 @@ final class SignalQualityTesterFrame extends JFrame {
 		footer.setBackground(PANEL_BG);
 		footer.setBorder(new EmptyBorder(6, 10, 8, 10));
 		boolean showSecondaryQuality=dabMode||dvbtMode||gsmMode||rdsMode||lteMode||nrMode||umtsMode;
-		JPanel qualityRows = new JPanel(new GridLayout(dvbt2Mode ? 3 : showSecondaryQuality ? 2 : 1, 1, 0, 2));
+		JPanel qualityRows = new JPanel(new GridLayout(showSecondaryQuality || dvbt2Mode ? 2 : 1, 1, 0, 2));
 		qualityRows.setBackground(PANEL_BG);
 		qualityRows.add(qualityPanel);
 		if (showSecondaryQuality || dvbt2Mode) {
 			qualityRows.add(dabLockPanel);
 		}
-		if (dvbt2Mode) qualityRows.add(dvbt2CrcPanel);
 		footer.add(qualityRows, BorderLayout.NORTH);
-		footer.add(detailLabel, BorderLayout.CENTER);
-		if (dvbt2Mode) footer.add(dvbt2NetworkHintLabel, BorderLayout.EAST);
+		if (!dvbtMode && !dvbt2Mode) footer.add(detailLabel, BorderLayout.CENTER);
 
 		scatterPanel.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
 		spectrumPanel.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
 		dabConstellationPanel.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
 		dvbt2P2Panel.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
-		JPanel plots = new JPanel(dabMode || ism868Mode || gpsMode || tetraMode
+		JPanel plots = new JPanel(dabMode || dvbtMode || dvbt2Mode || ism868Mode || gpsMode || tetraMode
 				? new BorderLayout(0, 7) : new GridLayout(1, 2, 6, 0));
 		plots.setBackground(PANEL_BG);
 		plots.setBorder(new EmptyBorder(0, 8, 0, 8));
-		if (dvbt2Mode) {
-			plots.add(createDvbt2Column(dvbt2P2Panel, dvbt2PreLabel));
-			plots.add(createDvbt2Column(dabConstellationPanel, dvbt2PostLabel));
+		if (dvbtMode) {
+			JPanel row = new JPanel(new GridLayout(1, 3, 6, 0));
+			row.setBackground(PANEL_BG);
+			JPanel parameters = new JPanel(new BorderLayout());
+			parameters.setBackground(PANEL_BG);
+			parameters.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(Color.DARK_GRAY), new EmptyBorder(10, 12, 8, 12)));
+			dvbtMuxParameters.setForeground(MUTED_FG);
+			dvbtMuxParameters.setFont(dvbtMuxParameters.getFont().deriveFont(dvbtMuxParameters.getFont().getSize2D() + 1f));
+			parameters.add(dvbtMuxParameters, BorderLayout.NORTH);
+			dvbtPilotPanel.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
+			row.add(parameters); row.add(dvbtPilotPanel); row.add(dabConstellationPanel);
+			plots.add(row, BorderLayout.CENTER);
+		} else if (dvbt2Mode) {
+			JPanel summary = new JPanel(new BorderLayout());
+			summary.setBackground(PANEL_BG);
+			summary.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(Color.DARK_GRAY), new EmptyBorder(10, 12, 8, 12)));
+			dvbt2ParameterTable.setBackground(PANEL_BG); dvbt2ParameterTable.setForeground(TEXT_FG);
+			dvbt2ParameterTable.setGridColor(new Color(0x333333)); dvbt2ParameterTable.setTableHeader(null);
+			dvbt2ParameterTable.setFillsViewportHeight(true); dvbt2ParameterTable.setAutoResizeMode(JTable.AUTO_RESIZE_ALL_COLUMNS);
+			dvbt2ParameterTable.setRowHeight(21);
+			for (int c = 0; c < 4; c++) {
+				javax.swing.table.TableColumn column = dvbt2ParameterTable.getColumnModel().getColumn(c);
+				column.setMinWidth(150); column.setPreferredWidth(260);
+			}
+			JScrollPane parameterScroll = new JScrollPane(dvbt2ParameterTable);
+			parameterScroll.getViewport().setBackground(PANEL_BG);
+			parameterScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+			summary.add(parameterScroll, BorderLayout.CENTER); summary.setPreferredSize(new Dimension(600, 155));
+			JPanel graphs = new JPanel(new GridLayout(1, 3, 6, 0)); graphs.setBackground(PANEL_BG);
+			for (Dvbt2Plot plot : dvbt2Plots) { plot.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY)); graphs.add(plot); }
+			plots.add(summary, BorderLayout.NORTH); plots.add(graphs, BorderLayout.CENTER);
 		} else if (gsmMode || rdsMode) {
 			gsmParameterLabel.setBorder(BorderFactory.createCompoundBorder(
 					BorderFactory.createLineBorder(Color.DARK_GRAY), new EmptyBorder(14, 18, 14, 18)));
@@ -483,8 +541,8 @@ final class SignalQualityTesterFrame extends JFrame {
 		add(header, BorderLayout.NORTH);
 		add(plots, BorderLayout.CENTER);
 		add(footer, BorderLayout.SOUTH);
-		setSize(gpsMode ? 1050 : bluetoothMode || wifiMode ? 900 : dvbt2Mode || ism868Mode || tetraMode ? 1100 : lteMode ? 900 : 760,
-				dvbt2Mode ? 650 : bluetoothMode ? 680 : gpsMode ? 665 : ism868Mode ? 560 : dabMode || wifiMode || lteMode ? 570 : nrMode || umtsMode ? 500 : tetraMode ? 520
+		setSize(gpsMode ? 1050 : bluetoothMode || wifiMode ? 900 : dvbtMode || dvbt2Mode || ism868Mode || tetraMode ? 1100 : lteMode ? 900 : 760,
+				dvbtMode || dvbt2Mode ? 650 : bluetoothMode ? 680 : gpsMode ? 665 : ism868Mode ? 560 : dabMode || wifiMode || lteMode ? 570 : nrMode || umtsMode ? 500 : tetraMode ? 520
 						: gsmMode || rdsMode ? 445 : 420);
 		PersistentWindowSize.install(this, "window.signal."
 				+ mode.trim().toLowerCase(Locale.US).replaceAll("[^a-z0-9]+", "-") + ".");
@@ -495,6 +553,8 @@ final class SignalQualityTesterFrame extends JFrame {
 			@Override
 			public void windowClosed(WindowEvent e) {
 				repaintTimer.stop();
+				Dvbt2Receiver t2Receiver=dvbt2Receiver;
+				if(t2Receiver!=null)t2Receiver.close();
 				if (tetraAnalyzerPanel != null) tetraAnalyzerPanel.close();
 				stopWifiWorker();
 				stopBluetoothWorker();
@@ -837,15 +897,17 @@ final class SignalQualityTesterFrame extends JFrame {
 		System.arraycopy(iqData, length - copyLength, copy, 0, copyLength);
 		synchronized (wifiQueue) {
 			if (wifiWorkerClosed) return;
-			boolean reset = oversized;
 			if (wifiQueuedBytes + copyLength > WIFI_MAX_QUEUED_BYTES) {
-				wifiQueue.clear();
-				wifiQueuedBytes = 0;
-				reset = true;
+				// Keep the already queued contiguous recording. Clearing it here
+				// repeatedly starves the decoder when replay outruns the worker.
+				wifiInputDropped = true;
+			} else {
+				boolean reset = oversized || wifiInputDropped;
+				wifiInputDropped = false;
+				wifiQueue.addLast(new WifiChunk(copy, centerFreqHz, sampleRateHz, captureMillis, reset));
+				wifiQueuedBytes += copyLength;
+				wifiQueue.notifyAll();
 			}
-			wifiQueue.addLast(new WifiChunk(copy, centerFreqHz, sampleRateHz, captureMillis, reset));
-			wifiQueuedBytes += copyLength;
-			wifiQueue.notifyAll();
 		}
 		synchronized (wifiDsssQueue) {
 			if (wifiWorkerClosed) return;
@@ -887,14 +949,33 @@ final class SignalQualityTesterFrame extends JFrame {
 			if (supplier != null) { long supplied = supplier.getAsLong(); if (supplied > 0L) captureMillis = supplied; }
 			latestTetraResult = tetraDecoder.accept(centerFreqHz, sampleRateHz, iqData, evenLength, captureMillis);
 		}
+		if(dvbt2Mode && (centerFreqHz!=dvbtOfdmCenterHz || sampleRateHz!=dvbtOfdmSampleRateHz)) {
+			Dvbt2Receiver old=dvbt2Receiver;if(old!=null)old.close();
+			dvbt2Receiver=sampleRateHz>=8_000_000?new Dvbt2Receiver(sampleRateHz):null;
+			dvbtOfdmCenterHz=centerFreqHz;dvbtOfdmSampleRateHz=sampleRateHz;
+		}
+		if(dvbt2Mode && dvbt2Receiver!=null)dvbt2Receiver.offer(iqData,evenLength);
+		if (dvbtMode && (centerFreqHz != dvbtOfdmCenterHz || sampleRateHz != dvbtOfdmSampleRateHz)) {
+			synchronized (this) {
+				dvbtOfdmCenterHz = centerFreqHz;
+				dvbtOfdmSampleRateHz = sampleRateHz;
+				dvbtOfdmGeneration++;
+				dvbtOfdmAnalyzer = new DvbtOfdmAnalyzer();
+				latestDvbtOfdmResult = null;
+				dvbtSignalling = null;
+				dvbtTpsCaptureLength = 0;
+				dvbtTpsCapture = new byte[DVBT_TPS_CAPTURE_BYTES];
+				dabHistoryLength = 0;
+			}
+		}
 		if (dvbtMode) offerDvbtTpsCapture(sampleRateHz, iqData, evenLength);
-		if (dvbt2Mode) offerDvbt2SignallingCapture(sampleRateHz, iqData, evenLength);
 		if (nrMode) appendNrHistory(centerFreqHz, iqData, evenLength, sampleRateHz);
 		if (ism868Mode) appendIsm868History(centerFreqHz, sampleRateHz, iqData, evenLength);
 		byte[] dabAnalysisData = iqData;
 		int dabAnalysisLength = evenLength;
-		if (dabMode || dvbtMode || dvbt2Mode || gsmMode || rdsMode || lteMode || umtsMode) {
-			dabAnalysisLength = appendDabHistory(iqData, evenLength);
+		if (dabMode || dvbtMode || gsmMode || rdsMode || lteMode || umtsMode) {
+			dabAnalysisLength = dvbtMode ? appendDvbtOfdmHistory(iqData, evenLength, sampleRateHz)
+					: appendDabHistory(iqData, evenLength);
 			dabAnalysisData = dabHistory;
 		}
 		long now = System.nanoTime();
@@ -950,11 +1031,12 @@ final class SignalQualityTesterFrame extends JFrame {
 					dabMetrics);
 			scheduleDabFicAnalysis(centerFreqHz, dabAnalysisData, dabAnalysisLength, sampleRateHz);
 		}
-		DvbtSignalAnalyzer.Result dvbtResult = dvbtMode
-				? dvbtAnalyzer.analyze(dabAnalysisData, dabAnalysisLength, sampleRateHz) : null;
+		if (dvbtMode) scheduleDvbtOfdmAnalysis(dabAnalysisData, dabAnalysisLength, sampleRateHz);
+		DvbtSignalAnalyzer.Result dvbtResult = dvbtMode ? latestDvbtOfdmResult : null;
 		if (dvbtResult != null) dvbtResult = dvbtResult.withSignalling(dvbtSignalling);
-		if (dvbt2Mode) scheduleDvbt2Analysis(dabAnalysisData, dabAnalysisLength, sampleRateHz);
 		Dvbt2SignalAnalyzer.Result dvbt2Result = dvbt2Mode ? latestDvbt2Result : null;
+		if(dvbt2Mode){Dvbt2Receiver receiver=dvbt2Receiver;Dvbt2Receiver.View v=receiver==null?null:receiver.view();
+			dvbt2Result=new Dvbt2SignalAnalyzer.Result(new float[0],receiver==null?0:receiver.syncQuality(),0,0,0,0,v==null?"--":v.fft,v==null?"--":v.guard,v==null?"--":v.modulation,"--",v==null?"Waiting for IQ":v.state);}
 		if (gsmMode) scheduleGsmAnalysis(dabAnalysisData, dabAnalysisLength, sampleRateHz);
 		GsmSignalAnalyzer.Result gsmResult = gsmMode ? latestGsmResult : null;
 		if (rdsMode) scheduleRdsAnalysis(dabAnalysisData, dabAnalysisLength, sampleRateHz);
@@ -1263,6 +1345,27 @@ final class SignalQualityTesterFrame extends JFrame {
 		worker.start();
 	}
 
+	private synchronized void scheduleDvbtOfdmAnalysis(byte[] iqData, int length, int sampleRateHz) {
+		if (dvbtOfdmAnalysisRunning || length < 16_384 || sampleRateHz < 8_000_000) return;
+		int wanted = Math.min(length & ~1, ((int) Math.ceil(sampleRateHz * .012)) * 2);
+		final byte[] capture = new byte[wanted];
+		System.arraycopy(iqData, (length - wanted) & ~1, capture, 0, wanted);
+		final int generation = dvbtOfdmGeneration;
+		final DvbtOfdmAnalyzer analyzer = dvbtOfdmAnalyzer;
+		dvbtOfdmAnalysisRunning = true;
+		Thread worker = new Thread(() -> {
+			try {
+				DvbtSignalAnalyzer.Result result = analyzer.analyze(capture, capture.length, sampleRateHz);
+				synchronized (SignalQualityTesterFrame.this) {
+					if (generation == dvbtOfdmGeneration) latestDvbtOfdmResult = result;
+				}
+			} finally { dvbtOfdmAnalysisRunning = false; }
+		}, "DVB-T constellation analyzer");
+		worker.setDaemon(true);
+		worker.setPriority(Thread.NORM_PRIORITY);
+		worker.start();
+	}
+
 	private synchronized void scheduleDvbt2Analysis(byte[] iqData, int length, int sampleRateHz) {
 		/* L1 acquisition is deliberately exclusive because it scans a much longer
 		 * capture. Once L1 is locked it never blocks the lightweight live monitor. */
@@ -1407,22 +1510,24 @@ final class SignalQualityTesterFrame extends JFrame {
 				Math.max(16_384, ((int) Math.ceil(sampleRateHz * 0.090)) * 2));
 		int copy = Math.min(length, required - dvbtTpsCaptureLength) & ~1;
 		if (copy > 0) {
-			System.arraycopy(iqData, length - copy, dvbtTpsCapture, dvbtTpsCaptureLength, copy);
+			System.arraycopy(iqData, 0, dvbtTpsCapture, dvbtTpsCaptureLength, copy);
 			dvbtTpsCaptureLength += copy;
 		}
 		if (dvbtTpsCaptureLength < required) return;
 		final byte[] capture = new byte[required];
+		final int generation = dvbtOfdmGeneration;
 		System.arraycopy(dvbtTpsCapture, 0, capture, 0, required);
 		dvbtTpsRunning = true;
 		Thread worker = new Thread(() -> {
 			try {
-				DvbtSignalAnalyzer.Result result = new DvbtSignalAnalyzer(true)
-						.analyze(capture, capture.length, sampleRateHz);
-				if (result != null && !"--".equals(result.codeRate)) {
-					dvbtSignalling = result;
-					synchronized (SignalQualityTesterFrame.this) { dvbtTpsCapture = null; }
-				} else {
-					synchronized (SignalQualityTesterFrame.this) { dvbtTpsCaptureLength = 0; }
+				DvbtSignalAnalyzer.Result result = new DvbtOfdmAnalyzer(true).analyze(capture, capture.length, sampleRateHz);
+				synchronized (SignalQualityTesterFrame.this) {
+					if (generation == dvbtOfdmGeneration) {
+						if (result != null && !"--".equals(result.codeRate)) {
+							dvbtSignalling = result;
+							dvbtTpsCapture = null;
+						} else dvbtTpsCaptureLength = 0;
+					}
 				}
 			} finally {
 				dvbtTpsRunning = false;
@@ -1431,6 +1536,24 @@ final class SignalQualityTesterFrame extends JFrame {
 		worker.setDaemon(true);
 		worker.setPriority(Thread.MIN_PRIORITY);
 		worker.start();
+	}
+
+	private int appendDvbtOfdmHistory(byte[] iqData, int length, int sampleRateHz) {
+		int capacity = Math.min(dabHistory.length, Math.max(16_384, (int) Math.ceil(sampleRateHz * .012) * 2)) & ~1;
+		int copy = Math.min(length, capacity) & ~1;
+		if (copy == capacity) {
+			System.arraycopy(iqData, length - copy, dabHistory, 0, copy);
+			dabHistoryLength = copy;
+		} else if (copy > 0) {
+			int overflow = Math.max(0, dabHistoryLength + copy - capacity);
+			if (overflow > 0) {
+				System.arraycopy(dabHistory, overflow, dabHistory, 0, dabHistoryLength - overflow);
+				dabHistoryLength -= overflow;
+			}
+			System.arraycopy(iqData, length - copy, dabHistory, dabHistoryLength, copy);
+			dabHistoryLength += copy;
+		}
+		return dabHistoryLength;
 	}
 
 	private int appendDabHistory(byte[] iqData, int length) {
@@ -1977,9 +2100,28 @@ final class SignalQualityTesterFrame extends JFrame {
 
 	private void updateView() {
 		Snapshot active = snapshot;
+		if (dvbt2Mode) {
+			Dvbt2Receiver receiver=dvbt2Receiver;Dvbt2Receiver.View t2=receiver==null?null:receiver.view();
+			for(int i=0;i<dvbt2Plots.length;i++)dvbt2Plots[i].setPoints(t2==null?null:i==0?t2.p1:i==1?t2.p2:t2.data);
+			Dvbt2P2Decoder.Result parameters=receiver==null?null:receiver.parameters();
+			dvbt2Plots[2].setTitle(parameters==null?"PLP cells, equalized":"PLP "+parameters.plpId+" cells, equalized");
+			String state=t2==null?"Waiting for signal":t2.state;
+			if(parameters!=dvbt2DisplayedParameters || !state.equals(dvbt2DisplayedState)) {
+			dvbt2DisplayedParameters=parameters;dvbt2DisplayedState=state;
+			String details="Status|"+state;
+			if(parameters!=null){Dvbt2SignalAnalyzer.Result decoded=Dvbt2SignalAnalyzer.Result.empty("").withSignalling(parameters);details+="\n"+decoded.l1PreDetails+"\n"+decoded.l1PostDetails;}
+			if(!details.equals(dvbt2ParameterSignature)){
+				dvbt2ParameterSignature=details;java.util.Map<String,String> values=new java.util.HashMap<String,String>();
+				for(String line:details.split("\n")){int separator=line.indexOf('|');if(separator>0)values.put(line.substring(0,separator),line.substring(separator+1).replaceAll("\\s*\\[\\d+\\]", "").replace(" *Slovakia", ""));}
+				int rows=(DVBT2_PARAMETERS.length+3)/4;while(dvbt2ParameterModel.getRowCount()<rows)dvbt2ParameterModel.addRow(new Object[]{"","","",""});
+				for(int i=0;i<DVBT2_PARAMETERS.length;i++){String key=DVBT2_PARAMETERS[i],value=values.get(key),cell=key+": "+(value==null?"--":value);int row=i%rows,column=i/rows;if(!cell.equals(dvbt2ParameterModel.getValueAt(row,column)))dvbt2ParameterModel.setValueAt(cell,row,column);}
+			}
+			}
+		}
 		scatterPanel.setSnapshot(active);
 		spectrumPanel.setSnapshot(active);
 		dabConstellationPanel.setSnapshot(active);
+		dvbtPilotPanel.setSnapshot(active);
 		dvbt2P2Panel.setSnapshot(active);
 		if (wifiMode) wifiNetworkTablePanel.refresh();
 		if (bluetoothMode) bluetoothDeviceTablePanel.refresh();
@@ -2047,9 +2189,15 @@ final class SignalQualityTesterFrame extends JFrame {
 			dabServiceTablePanel.update(fic);
 		} else if (dvbtMode && active.dvbtResult != null) {
 			DvbtSignalAnalyzer.Result dvbt = active.dvbtResult;
+			dvbtMuxParameters.setText(String.format(Locale.US,
+					"<html>FFT: %s<br>Guard: %s<br>Modulation: %s<br>Code: %s<br>CP: %.2f<br>Pilots: %.2f<br>CFO: %.0f Hz<br>TPS: %s</html>",
+					dvbt.fftMode, dvbt.guard, dvbt.modulation, dvbt.codeRate,
+					dvbt.cpCorrelation, dvbt.pilotCoherence, dvbt.frequencyCorrectionHz,
+					dvbtSignalling != null ? "verified" : "--"));
 			detailLabel.setText(String.format(Locale.US,
-					"%s   %s %s %s   code %s   MER %.1f dB   CP %.2f   pilots %.2f   CFO %.0f Hz",
-					dvbt.state, dvbt.fftMode, dvbt.guard, dvbt.modulation, dvbt.codeRate, dvbt.merDb,
+					"%s   %s %s %s   code %s%s   MER %.1f dB   CP %.2f   pilots %.2f   CFO %.0f Hz",
+					dvbt.state, dvbt.fftMode, dvbt.guard, dvbt.modulation, dvbt.codeRate,
+					dvbtSignalling != null ? " (TPS BCH verified, cached)" : "", dvbt.merDb,
 					dvbt.cpCorrelation, dvbt.pilotCoherence, dvbt.frequencyCorrectionHz));
 		} else if (dvbt2Mode && active.dvbt2Result != null) {
 			Dvbt2SignalAnalyzer.Result t2 = active.dvbt2Result;
@@ -2640,7 +2788,7 @@ final class SignalQualityTesterFrame extends JFrame {
 			return String.format(Locale.US,"unsupported TBS %d b, LDPC skipped",
 					pdsch.transportBlockBits);
 		return String.format(Locale.US,"%s, TBS %d b, %d it, syndrome %d",
-				pdsch.transportBlock.crcOk?"CRC OK":"CRC fail",pdsch.transportBlockBits,
+				pdsch.transportBlock.crcOk?"CRC OK":"CRC / LDPC fail",pdsch.transportBlockBits,
 				pdsch.transportBlock.iterations,pdsch.transportBlock.syndromeErrors);
 	}
 
@@ -3007,6 +3155,7 @@ final class SignalQualityTesterFrame extends JFrame {
 
 	private static final class DabLockPanel extends JPanel {
 		private volatile Snapshot snapshot;
+		private boolean syncOnly;
 
 		DabLockPanel() {
 			setBackground(PANEL_BG);
@@ -3045,7 +3194,7 @@ final class SignalQualityTesterFrame extends JFrame {
 											? active.wifiResult.quality : constellation == null ? 0 : constellation.lockScore;
 				Color color = lock >= 55 ? QUALITY_GOOD : lock >= 35 ? QUALITY_WARN : QUALITY_BAD;
 				g.setColor(TEXT_FG);
-				String label = active != null && active.dvbt2Result != null ? "DEMOD"
+				String label = active != null && active.dvbt2Result != null ? (syncOnly ? "SYNC" : "DEMOD")
 						: active != null && active.gsmResult != null ? "FCCH"
 						: active != null && active.rdsResult != null ? "RDS"
 						: active != null && active.lteResult != null ? "QPSK"
@@ -3290,7 +3439,61 @@ final class SignalQualityTesterFrame extends JFrame {
 		}
 	}
 
+	private static final class DvbtPilotPanel extends JPanel {
+		private Snapshot snapshot;
+		DvbtPilotPanel() { setBackground(PANEL_BG); }
+		void setSnapshot(Snapshot value) { snapshot = value; repaint(); }
+		@Override protected void paintComponent(Graphics graphics) {
+			super.paintComponent(graphics);
+			Graphics2D g = (Graphics2D) graphics.create();
+			try {
+				int width=getWidth(), height=getHeight(), cx=width/2, cy=height/2;
+				int radius=Math.max(10, Math.min(width-32, height-52)/2);
+				g.setColor(GRID);
+				g.drawLine(cx-radius,cy,cx+radius,cy);
+				g.drawLine(cx,cy-radius,cx,cy+radius);
+				g.drawOval(cx-radius,cy-radius,radius*2,radius*2);
+				g.setColor(MUTED_FG);
+				g.drawString("DVB-T equalized pilots", 12, 16);
+				DvbtSignalAnalyzer.Result result = snapshot == null ? null : snapshot.dvbtResult;
+				if (result == null || result.pilotPoints.length == 0) {
+					g.drawString("Waiting for pilot synchronization...", 12, 36);
+					return;
+				}
+				g.setColor(result.quality >= 65 ? QUALITY_GOOD : result.quality >= 35 ? QUALITY_WARN : POINT);
+				for (int p=0; p+1<result.pilotPoints.length; p+=2) {
+					float x=result.pilotPoints[p]/1.5f, y=result.pilotPoints[p+1]/1.5f;
+					if (Math.abs(x)>1 || Math.abs(y)>1) continue;
+					g.fillRect(cx+Math.round(x*radius),cy-Math.round(y*radius),2,2);
+				}
+				g.setColor(MUTED_FG);
+				g.drawString("BPSK pilots, normalized to +/-1", 12, height-8);
+			} finally { g.dispose(); }
+		}
+	}
+
+	private static final class Dvbt2Plot extends JPanel {
+		private String title;private volatile float[] points;private float scale=1;
+		Dvbt2Plot(String title){this.title=title;setBackground(PANEL_BG);}
+		void setTitle(String value){if(!value.equals(title)){title=value;repaint();}}
+		void setPoints(float[] value){
+			if(points==value)return;
+			points=value;
+			if(value!=null && value.length>=2){float[] radii=new float[value.length/2];for(int i=0;i<radii.length;i++)radii[i]=(float)Math.hypot(value[2*i],value[2*i+1]);java.util.Arrays.sort(radii);scale=.9f/Math.max(1e-8f,radii[(radii.length-1)*95/100]);}
+			repaint();
+		}
+		@Override protected void paintComponent(Graphics graphics){super.paintComponent(graphics);Graphics2D g=(Graphics2D)graphics.create();
+			try{int w=getWidth(),h=getHeight(),cx=w/2,cy=h/2,r=Math.max(10,Math.min(w-32,h-50)/2);
+				g.setColor(GRID);g.drawLine(cx-r,cy,cx+r,cy);g.drawLine(cx,cy-r,cx,cy+r);g.drawOval(cx-r,cy-r,2*r,2*r);
+				g.setColor(MUTED_FG);g.drawString(title,8,16);float[] data=points;
+				if(data==null||data.length<2){g.drawString("Waiting for signal...",8,36);return;}
+				g.setColor(QUALITY_GOOD);
+				for(int i=0;i+1<data.length;i+=2){float x=data[i]*scale,y=data[i+1]*scale;if(Math.abs(x)<=1&&Math.abs(y)<=1)g.fillRect(cx+Math.round(x*r),cy-Math.round(y*r),2,2);}
+			}finally{g.dispose();}}
+	}
+
 	private static final class DabConstellationPanel extends JPanel {
+		private boolean dvbtOfdmMode;
 		private volatile Snapshot snapshot;
 
 		DabConstellationPanel() {
@@ -3339,8 +3542,9 @@ final class SignalQualityTesterFrame extends JFrame {
 					for (int xi = 1 - Math.max(2, levels); xi < Math.max(2, levels); xi += 2) {
 						int yLevels = levels == 1 ? 1 : levels;
 						for (int yi = 1 - yLevels; yi < yLevels; yi += 2) {
-							int x = cx + Math.round(xi / scale * radius * 0.86f);
-							int y = cy - Math.round(yi / scale * radius * 0.86f);
+							float plotRadius = dvbtOfdmMode && dvbt != null ? 0.94f : 0.86f;
+							int x = cx + Math.round(xi / scale * radius * plotRadius);
+							int y = cy - Math.round(yi / scale * radius * plotRadius);
 							g.drawOval(x - 2, y - 2, 4, 4);
 						}
 					}

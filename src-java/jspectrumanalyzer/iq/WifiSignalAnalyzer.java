@@ -18,6 +18,7 @@ final class WifiSignalAnalyzer {
 	private static final int SHORT_PERIOD = 16;
 	private static final int MIN_PACKET_SAMPLES = 400;
 	private static final int OVERLAP_SAMPLES = 65_536;
+	private static final int MIN_OVERLAP_SAMPLES = 800;
 	private static final int MAX_MANAGEMENT_PSDU_BYTES = 1_536;
 	private static final double DETECTION_THRESHOLD = .72d;
 	private static final double MIN_SHORT_POWER = 4d;
@@ -53,6 +54,7 @@ final class WifiSignalAnalyzer {
 	}
 
 	private byte[] overlap = new byte[0];
+	private int pendingOverlapStart;
 	private int overlapSampleRateHz;
 	private long decodedPackets;
 	private long detectedPreambles;
@@ -102,8 +104,10 @@ final class WifiSignalAnalyzer {
 		byte[] combined = new byte[overlap.length + analysisIq.length];
 		System.arraycopy(overlap, 0, combined, 0, overlap.length);
 		System.arraycopy(analysisIq, 0, combined, overlap.length, analysisIq.length);
+		pendingOverlapStart = combined.length / 2;
 		Result found = scan(centerFreqHz, combined, carriedSamples);
-		int keepSamples = Math.min(OVERLAP_SAMPLES, combined.length / 2);
+		int required = Math.max(MIN_OVERLAP_SAMPLES, combined.length / 2 - pendingOverlapStart);
+		int keepSamples = Math.min(Math.min(OVERLAP_SAMPLES, required), combined.length / 2);
 		overlap = Arrays.copyOfRange(combined, combined.length - keepSamples * 2, combined.length);
 		if (found != null) latest = found;
 		else if (latest.decodedPackets == 0)
@@ -195,7 +199,8 @@ final class WifiSignalAnalyzer {
 					diagnosticShortRuns++;
 					int roughStart = runStart;
 					double coarseCfo = shortCfo(iq, Math.max(0, roughStart), samples);
-					LtfLock ltf = findLongTraining(iq, roughStart, coarseCfo);
+					LtfLock ltf = looksLikeNarrowTone(iq, roughStart, coarseCfo)
+							? null : findLongTraining(iq, roughStart, coarseCfo);
 					if (ltf == null) {
 						/* Do not repeatedly rescan the same non-OFDM burst. */
 						suppressUntil = roughStart + 320;
@@ -204,17 +209,19 @@ final class WifiSignalAnalyzer {
 						int signalEnd = ltf.usefulStart + 208;
 						if (packetStart >= 0 && signalEnd <= samples) {
 							suppressUntil = signalEnd;
-							/* A packet wholly in the overlap was counted in the previous block. */
-							if (signalEnd > carriedSamples) {
-								detectedPreambles++;
-								Result decoded = decodeSignal(centerFreqHz, iq, ltf);
-								if (decoded.lSigValid) decodedPackets++;
-								decoded = decoded.withCounts(detectedPreambles, decodedPackets);
-								int packetEnd = legacyPacketEnd(ltf, decoded);
-								if (packetEnd > suppressUntil) suppressUntil = packetEnd;
-								if (best == null || decoded.quality > best.quality
-										|| decoded.lSigValid && !best.lSigValid) best = decoded;
-							}
+							/* Retry payloads crossing a block boundary, without recounting headers. */
+							boolean newHeader = signalEnd > carriedSamples;
+							if (newHeader) detectedPreambles++;
+							Result decoded = decodeSignal(centerFreqHz, iq, ltf, carriedSamples);
+							if (newHeader && decoded.lSigValid) decodedPackets++;
+							decoded = decoded.withCounts(detectedPreambles, decodedPackets);
+							int packetEnd = legacyPacketEnd(ltf, decoded);
+							if (decoded.lSigValid && decoded.lengthBytes <= MAX_MANAGEMENT_PSDU_BYTES
+									&& packetEnd + 16 > samples)
+								pendingOverlapStart = Math.min(pendingOverlapStart, Math.max(0, roughStart - 128));
+							if (packetEnd > suppressUntil) suppressUntil = packetEnd;
+							if (best == null || decoded.quality > best.quality
+									|| decoded.lSigValid && !best.lSigValid) best = decoded;
 						}
 					}
 					run = 0;
@@ -238,6 +245,30 @@ final class WifiSignalAnalyzer {
 		return best;
 	}
 
+	/* A continuous narrowband interferer also repeats every 16 samples after
+	 * CFO correction. Real short training occupies twelve different bins; a
+	 * single dominant bin cannot supply a usable OFDM training sequence. */
+	private static boolean looksLikeNarrowTone(byte[] iq, int start, double cfoHz) {
+		double[] real = new double[SHORT_PERIOD], imag = new double[SHORT_PERIOD];
+		double angle = -2d * Math.PI * cfoHz / SAMPLE_RATE_HZ;
+		double stepR = Math.cos(angle), stepI = Math.sin(angle), wr = 1d, wi = 0d;
+		for (int n = 0; n < 64; n++) {
+			double i = iq[(start + n) * 2], q = iq[(start + n) * 2 + 1];
+			int index = n & (SHORT_PERIOD - 1);
+			real[index] += i * wr - q * wi;
+			imag[index] += i * wi + q * wr;
+			double next = wr * stepR - wi * stepI;
+			wi = wr * stepI + wi * stepR; wr = next;
+		}
+		fft(real, imag);
+		double total = 0d, strongest = 0d;
+		for (int bin = 0; bin < SHORT_PERIOD; bin++) {
+			double power = real[bin] * real[bin] + imag[bin] * imag[bin];
+			total += power; strongest = Math.max(strongest, power);
+		}
+		return strongest > .90d * total;
+	}
+
 	private LtfLock findLongTraining(byte[] iq, int roughStart, double coarseCfoHz) {
 		int samples = iq.length / 2;
 		int first = Math.max(0, roughStart + 110);
@@ -245,18 +276,68 @@ final class WifiSignalAnalyzer {
 		double best = 0, bestRepeat = 0, bestScore = 0;
 		int bestAt = -1, bestOrientation = 1;
 		double bestCfo = coarseCfoHz;
+		// Aliases differ by multiples of 1/16 cycle per sample. Fold each
+		// matched product into 16 bins, then obtain all aliases with one FFT.
+		double[][] templateI = new double[2][FFT_SIZE], templateQ = new double[2][FFT_SIZE];
+		double referenceEnergy = 0d;
+		for (int n = 0; n < FFT_SIZE; n++)
+			referenceEnergy += LONG_TIME_I[n] * LONG_TIME_I[n] + LONG_TIME_Q[n] * LONG_TIME_Q[n];
+		for (int orientation = 1; orientation >= -1; orientation -= 2) {
+				int index = orientation == 1 ? 0 : 1;
+				double angle = 2d * Math.PI * coarseCfoHz * orientation / SAMPLE_RATE_HZ;
+				double stepR = Math.cos(angle), stepI = Math.sin(angle), cos = 1d, sin = 0d;
+				for (int n = 0; n < FFT_SIZE; n++) {
+					templateI[index][n] = LONG_TIME_I[n] * cos - LONG_TIME_Q[n] * sin;
+					templateQ[index][n] = LONG_TIME_I[n] * sin + LONG_TIME_Q[n] * cos;
+					double next = cos * stepR - sin * stepI;
+					sin = cos * stepI + sin * stepR; cos = next;
+				}
+		}
+		double[] corrR = new double[SHORT_PERIOD], corrI = new double[SHORT_PERIOD];
+		double repeatR = 0d, repeatI = 0d, firstPower = 0d, secondPower = 0d;
+		for (int n = 0; n < FFT_SIZE; n++) {
+			int a = (first + n) * 2, b = a + FFT_SIZE * 2;
+			double ar = iq[a], ai = iq[a + 1], br = iq[b], bi = iq[b + 1];
+			repeatR += ar * br + ai * bi; repeatI += ar * bi - ai * br;
+			firstPower += ar * ar + ai * ai; secondPower += br * br + bi * bi;
+		}
 		for (int at = first; at <= last; at++) {
-			double repetition = longTrainingRepetition(iq, at);
+			if (at > first) {
+				int a = (at - 1) * 2, b = a + FFT_SIZE * 2;
+				double ar = iq[a], ai = iq[a + 1], br = iq[b], bi = iq[b + 1];
+				repeatR -= ar * br + ai * bi; repeatI -= ar * bi - ai * br;
+				firstPower -= ar * ar + ai * ai; secondPower -= br * br + bi * bi;
+				a = (at + FFT_SIZE - 1) * 2; b = a + FFT_SIZE * 2;
+				ar = iq[a]; ai = iq[a + 1]; br = iq[b]; bi = iq[b + 1];
+				repeatR += ar * br + ai * bi; repeatI += ar * bi - ai * br;
+				firstPower += ar * ar + ai * ai; secondPower += br * br + bi * bi;
+			}
+			double repetition = Math.hypot(repeatR, repeatI)
+					/ Math.sqrt(Math.max(1d, firstPower * secondPower));
 			diagnosticBestLtfRepeat = Math.max(diagnosticBestLtfRepeat, repetition);
 			if (repetition < LTF_REPEAT_THRESHOLD) continue;
 			for (int orientation = 1; orientation >= -1; orientation -= 2) {
 				double orientedCfo = coarseCfoHz * orientation;
+				int template = orientation == 1 ? 0 : 1;
+				Arrays.fill(corrR, 0d); Arrays.fill(corrI, 0d);
+				double energy = 0d;
+				for (int n = 0; n < FFT_SIZE; n++) {
+					int offset = (at + n) * 2, bin = n & (SHORT_PERIOD - 1);
+					double i = iq[offset], q = orientation * iq[offset + 1];
+					double tr = templateI[template][n], ti = templateQ[template][n];
+					corrR[bin] += i * tr + q * ti;
+					corrI[bin] += q * tr - i * ti;
+					energy += i * i + q * q;
+				}
+				fft(corrR, corrI);
+				double denominator = Math.max(1e-12, Math.sqrt(energy * referenceEnergy));
 				/* STF phase determines CFO only modulo 20 MHz / 16 = 1.25 MHz.
 				 * Resolve the nearby aliases with the known L-LTF sequence. */
 				for (int alias = -2; alias <= 2; alias++) {
 					double candidateCfo = orientedCfo
 							+ alias * (SAMPLE_RATE_HZ / (double)SHORT_PERIOD);
-					double correlation = trainingCorrelation(iq, at, candidateCfo, orientation);
+					int bin = (alias + SHORT_PERIOD) & (SHORT_PERIOD - 1);
+					double correlation = Math.hypot(corrR[bin], corrI[bin]) / denominator;
 					double score = correlation * repetition;
 					if (score > bestScore) {
 						bestScore = score;
@@ -283,20 +364,7 @@ final class WifiSignalAnalyzer {
 		return new LtfLock(bestAt, best, bestCfo + residualHz, bestOrientation);
 	}
 
-	private double longTrainingRepetition(byte[] iq, int start) {
-		double real = 0, imag = 0, firstPower = 0, secondPower = 0;
-		for (int n = 0; n < FFT_SIZE; n++) {
-			int a = (start + n) * 2, b = (start + FFT_SIZE + n) * 2;
-			double ar = iq[a], ai = iq[a + 1], br = iq[b], bi = iq[b + 1];
-			real += ar * br + ai * bi;
-			imag += ar * bi - ai * br;
-			firstPower += ar * ar + ai * ai;
-			secondPower += br * br + bi * bi;
-		}
-		return Math.hypot(real, imag) / Math.sqrt(Math.max(1d, firstPower * secondPower));
-	}
-
-	private Result decodeSignal(long centerFreqHz, byte[] iq, LtfLock lock) {
+	private Result decodeSignal(long centerFreqHz, byte[] iq, LtfLock lock, int carriedSamples) {
 		Result best = null;
 		LtfLock bestLock = lock;
 		/* A matched-filter peak follows the strongest channel path, which can
@@ -314,9 +382,9 @@ final class WifiSignalAnalyzer {
 				bestLock = shifted;
 			}
 		}
-		if (best != null && best.lSigValid && "6 Mb/s".equals(best.rate)
+		if (best != null && best.lSigValid && legacyPacketEnd(bestLock, best) > carriedSamples
 				&& best.lengthBytes >= 28 && best.lengthBytes <= MAX_MANAGEMENT_PSDU_BYTES) {
-			WifiMacFrame mac = decodeLegacy6Psdu(iq, bestLock, best.lengthBytes, centerFreqHz);
+			WifiMacFrame mac = decodeLegacyPsdu(iq, bestLock, best.lengthBytes, best.rate, centerFreqHz);
 			if (mac != null && mac.fcsValid) {
 				int end = Math.min(iq.length / 2, legacyPacketEnd(bestLock, best));
 				double level = packetLevelDbfs(iq, Math.max(0, bestLock.usefulStart - 192), end);
@@ -414,9 +482,12 @@ final class WifiSignalAnalyzer {
 				System.currentTimeMillis());
 	}
 
-	private WifiMacFrame decodeLegacy6Psdu(byte[] iq, LtfLock lock, int lengthBytes,
-			long centerFreqHz) {
-		int symbols = (16 + lengthBytes * 8 + 6 + 23) / 24;
+	private WifiMacFrame decodeLegacyPsdu(byte[] iq, LtfLock lock, int lengthBytes,
+			String rate, long centerFreqHz) {
+		int dbps = dataBitsPerSymbol(rate);
+		int bitsPerCarrier = dbps <= 36 ? 1 : dbps <= 72 ? 2 : dbps <= 144 ? 4 : 6;
+		int codedPerSymbol = 48 * bitsPerCarrier;
+		int symbols = (16 + lengthBytes * 8 + 6 + dbps - 1) / dbps;
 		int dataStart = lock.usefulStart + 224;
 		if (dataStart < 0 || dataStart + (symbols - 1) * 80 + 64 > iq.length / 2) return null;
 		double[] firstI = fftSymbol(iq, lock.usefulStart, lock.cfoHz, lock.orientation);
@@ -430,8 +501,10 @@ final class WifiSignalAnalyzer {
 			channelI[bin] = (firstI[bin] + secondI[bin]) * .5d * reference;
 			channelQ[bin] = (firstQ[bin] + secondQ[bin]) * .5d * reference;
 		}
-		double[] coded = new double[symbols * 48];
+		double[] coded = new double[symbols * codedPerSymbol];
 		double previousPhase = 0d;
+		int pilotState = 0x7f;
+		pilotState = nextPilotState(pilotState); // L-SIG consumes the first polarity.
 		for (int symbol = 0; symbol < symbols; symbol++) {
 			double[] symbolI = fftSymbol(iq, dataStart + symbol * 80, lock.cfoHz, lock.orientation);
 			double[] symbolQ = lastImag;
@@ -441,21 +514,85 @@ final class WifiSignalAnalyzer {
 				doubledReal += value.real * value.real - value.imag * value.imag;
 				doubledImag += 2d * value.real * value.imag;
 			}
-			double phase = closestBpskPhase(.5d * Math.atan2(doubledImag, doubledReal), previousPhase);
+			double phase;
+			if (bitsPerCarrier == 1) {
+				phase = closestBpskPhase(.5d * Math.atan2(doubledImag, doubledReal), previousPhase);
+			} else {
+				int polarity = ((pilotState >> 6 ^ pilotState >> 3) & 1) == 0 ? 1 : -1;
+				double pilotR = 0d, pilotI = 0d;
+				for (int p = 0; p < PILOT_CARRIERS.length; p++) {
+					Complex value = matched(symbolI, symbolQ, channelI, channelQ, PILOT_CARRIERS[p]);
+					pilotR += value.real * PILOT_SIGNS[p] * polarity;
+					pilotI += value.imag * PILOT_SIGNS[p] * polarity;
+				}
+				phase = Math.atan2(pilotI, pilotR);
+			}
+			pilotState = nextPilotState(pilotState);
 			previousPhase = phase;
 			double cos = Math.cos(phase), sin = Math.sin(phase);
-			double[] interleaved = new double[48];
+			double[] interleaved = new double[codedPerSymbol];
 			for (int index = 0; index < DATA_CARRIERS.length; index++) {
-				Complex weighted = matched(symbolI, symbolQ, channelI, channelQ, DATA_CARRIERS[index]);
-				interleaved[index] = weighted.real * cos + weighted.imag * sin;
+				int carrier = DATA_CARRIERS[index], b = bin(carrier);
+				Complex value = equalize(symbolI, symbolQ, channelI, channelQ, carrier);
+				double real = value.real * cos + value.imag * sin;
+				double imag = value.imag * cos - value.real * sin;
+				double weight = channelI[b] * channelI[b] + channelQ[b] * channelQ[b];
+				demapCarrier(real, imag, weight, bitsPerCarrier, interleaved, index * bitsPerCarrier);
 			}
-			double[] deinterleaved = deinterleaveSignal(interleaved);
-			System.arraycopy(deinterleaved, 0, coded, symbol * 48, 48);
+			double[] deinterleaved = deinterleave(interleaved, bitsPerCarrier);
+			System.arraycopy(deinterleaved, 0, coded, symbol * codedPerSymbol, codedPerSymbol);
 		}
-		int[] scrambled = viterbi(coded, false);
+		int[] scrambled = viterbi(depuncture(coded, dbps, codedPerSymbol), false);
 		if (scrambled == null || scrambled.length < 16 + lengthBytes * 8) return null;
 		byte[] psdu = descramblePsdu(scrambled, lengthBytes);
 		return psdu == null ? null : WifiMacFrame.parse(psdu, centerFreqHz);
+	}
+
+	private static int nextPilotState(int state) {
+		return (state << 1 & 0x7e) | ((state >> 6 ^ state >> 3) & 1);
+	}
+
+	private static void demapCarrier(double real, double imag, double weight, int bits,
+			double[] output, int offset) {
+		if (bits == 1) { output[offset] = real * weight; return; }
+		int axisBits = bits / 2, count = 1 << axisBits;
+		double scale = bits == 2 ? Math.sqrt(2d) : bits == 4 ? Math.sqrt(10d) : Math.sqrt(42d);
+		for (int axis = 0; axis < 2; axis++) {
+			double sample = axis == 0 ? real : imag;
+			for (int bit = 0; bit < axisBits; bit++) {
+				double zero = Double.POSITIVE_INFINITY, one = Double.POSITIVE_INFINITY;
+				for (int label = 0; label < count; label++) {
+					int magnitude = axisBits == 1 ? 1 : axisBits == 2 ? 3 - 2 * (label >> 1 & 1)
+							: 4 + (1 - 2 * (label >> 1 & 1)) * (2 + (1 - 2 * (label >> 2 & 1)));
+					double point = (label & 1) == 0 ? -magnitude / scale : magnitude / scale;
+					double distance = (sample - point) * (sample - point);
+					if ((label >> bit & 1) == 0) zero = Math.min(zero, distance);
+					else one = Math.min(one, distance);
+				}
+				output[offset + axis * axisBits + bit] = (zero - one) * weight;
+			}
+		}
+	}
+
+	private static double[] deinterleave(double[] received, int bitsPerCarrier) {
+		int count = received.length, s = Math.max(bitsPerCarrier / 2, 1);
+		double[] output = new double[count];
+		for (int k = 0; k < count; k++) {
+			int i = count / 16 * (k % 16) + k / 16;
+			int j = s * (i / s) + (i + count - 16 * i / count) % s;
+			output[k] = received[j];
+		}
+		return output;
+	}
+
+	private static double[] depuncture(double[] coded, int dbps, int codedPerSymbol) {
+		int[] pattern = dbps * 2 == codedPerSymbol ? new int[] {1, 1}
+				: dbps * 4 == codedPerSymbol * 3 ? new int[] {1, 1, 1, 0, 0, 1}
+				: new int[] {1, 1, 1, 0};
+		double[] output = new double[coded.length * dbps * 2 / codedPerSymbol];
+		for (int n = 0, input = 0; n < output.length; n++)
+			if (pattern[n % pattern.length] != 0) output[n] = coded[input++];
+		return output;
 	}
 
 	private static byte[] descramblePsdu(int[] scrambled, int lengthBytes) {
@@ -496,13 +633,17 @@ final class WifiSignalAnalyzer {
 	}
 
 	private static int legacyPacketEnd(LtfLock lock, Result result) {
-		int dbps = "6 Mb/s".equals(result.rate) ? 24 : "9 Mb/s".equals(result.rate) ? 36
-				: "12 Mb/s".equals(result.rate) ? 48 : "18 Mb/s".equals(result.rate) ? 72
-				: "24 Mb/s".equals(result.rate) ? 96 : "36 Mb/s".equals(result.rate) ? 144
-				: "48 Mb/s".equals(result.rate) ? 192 : "54 Mb/s".equals(result.rate) ? 216 : 0;
+		int dbps = dataBitsPerSymbol(result.rate);
 		if (!result.lSigValid || dbps <= 0) return lock.usefulStart + 208;
 		int symbols = (16 + result.lengthBytes * 8 + 6 + dbps - 1) / dbps;
 		return lock.usefulStart + 224 + Math.max(0, symbols - 1) * 80 + 64;
+	}
+
+	private static int dataBitsPerSymbol(String rate) {
+		return "6 Mb/s".equals(rate) ? 24 : "9 Mb/s".equals(rate) ? 36
+				: "12 Mb/s".equals(rate) ? 48 : "18 Mb/s".equals(rate) ? 72
+				: "24 Mb/s".equals(rate) ? 96 : "36 Mb/s".equals(rate) ? 144
+				: "48 Mb/s".equals(rate) ? 192 : "54 Mb/s".equals(rate) ? 216 : 0;
 	}
 
 	private static double packetLevelDbfs(byte[] iq, int start, int end) {
@@ -543,18 +684,6 @@ final class WifiSignalAnalyzer {
 		int b = bin(carrier);
 		return new Complex(symbolI[b] * channelI[b] + symbolQ[b] * channelQ[b],
 				symbolQ[b] * channelI[b] - symbolI[b] * channelQ[b]);
-	}
-
-	private double trainingCorrelation(byte[] iq, int start, double cfoHz, int orientation) {
-		double real = 0, imag = 0, inputEnergy = 0, referenceEnergy = 0;
-		for (int n = 0; n < FFT_SIZE; n++) {
-			Complex sample = corrected(iq, start + n, cfoHz, orientation);
-			real += sample.real * LONG_TIME_I[n] + sample.imag * LONG_TIME_Q[n];
-			imag += sample.imag * LONG_TIME_I[n] - sample.real * LONG_TIME_Q[n];
-			inputEnergy += sample.real * sample.real + sample.imag * sample.imag;
-			referenceEnergy += LONG_TIME_I[n] * LONG_TIME_I[n] + LONG_TIME_Q[n] * LONG_TIME_Q[n];
-		}
-		return Math.hypot(real, imag) / Math.max(1e-12, Math.sqrt(inputEnergy * referenceEnergy));
 	}
 
 	private double shortCfo(byte[] iq, int start, int samples) {

@@ -105,10 +105,12 @@ final class WifiDsssAnalyzer {
 			}
 			if (lastStrong - first < 80) continue;
 			int coarseStart = first * symbolSamples;
+			BarkerCache cache = sampleRateHz % SYMBOL_RATE_HZ == 0
+					? new BarkerCache(coarseStart - symbolSamples * 2, symbolSamples * 244) : null;
 			for (int timing = -symbolSamples * 2; timing <= symbolSamples * 2; timing++) {
 				int start = coarseStart + timing;
 				if (start < 0) continue;
-				Decode decoded = decodeAt(re, im, start, sampleRateHz, shiftHz);
+				Decode decoded = decodeAt(re, im, start, sampleRateHz, shiftHz, cache);
 				if (decoded == null) continue;
 				int packetEnd = start + decoded.symbols * symbolSamples;
 				if (packetEnd <= carriedSamples) break;
@@ -125,13 +127,22 @@ final class WifiDsssAnalyzer {
 		return best;
 	}
 
-	private Decode decodeAt(float[] re, float[] im, int start, int sampleRateHz, double shiftHz) {
+	private Decode decodeAt(float[] re, float[] im, int start, int sampleRateHz, double shiftHz,
+			BarkerCache cache) {
 		int symbolSamples = Math.max(1, (int)Math.round(sampleRateHz / (double)SYMBOL_RATE_HZ));
 		int availableSymbols = Math.min(16_384, (re.length - start - symbolSamples) / symbolSamples);
 		if (availableSymbols < 240) return null;
 		int headerSymbols = 240;
 		double[] sr = new double[headerSymbols], si = new double[headerSymbols], metric = new double[headerSymbols];
-		correlateSymbols(re, im, start, sampleRateHz, sr, si, metric, 0, headerSymbols);
+		// The later acceptance check averages at most 224 normalized Barker
+		// correlations and requires 0.60. Even if every remaining symbol were
+		// perfect, weak early correlations cannot reach that threshold.
+		int prefixSymbols = 160;
+		correlateSymbols(re, im, start, sampleRateHz, sr, si, metric, 0, prefixSymbols, cache);
+		double prefixCorrelation = 0d;
+		for (int n = 0; n < prefixSymbols; n++) prefixCorrelation += metric[n];
+		if (prefixCorrelation + 64d < .60d * 224d - 1e-9) return null;
+		correlateSymbols(re, im, start, sampleRateHz, sr, si, metric, prefixSymbols, headerSymbols, cache);
 		for (int polarity = 0; polarity <= 1; polarity++) {
 			int[] bits = descramble(sr, si, polarity);
 			for (int sfdAt = 96; sfdAt <= 160 && sfdAt + 64 <= bits.length; sfdAt++) {
@@ -168,7 +179,7 @@ final class WifiDsssAnalyzer {
 					double[] fullR = Arrays.copyOf(sr, requiredSymbols);
 					double[] fullI = Arrays.copyOf(si, requiredSymbols);
 					correlateSymbols(re, im, start, sampleRateHz, fullR, fullI, null,
-							sr.length, requiredSymbols);
+							sr.length, requiredSymbols, cache);
 					sr = fullR; si = fullI;
 					bits = descramble(sr, si, polarity);
 				}
@@ -201,10 +212,29 @@ final class WifiDsssAnalyzer {
 		return 10d * Math.log10(Math.max(1e-12, normalized));
 	}
 
+	private static final class BarkerCache {
+		final int start;
+		final double[] real, imag, metric;
+		final boolean[] valid;
+		BarkerCache(int start, int length) {
+			this.start = start;
+			real = new double[length]; imag = new double[length]; metric = new double[length];
+			valid = new boolean[length];
+		}
+	}
+
 	private static void correlateSymbols(float[] re, float[] im, int start, int sampleRateHz,
-			double[] sr, double[] si, double[] metric, int firstSymbol, int endSymbol) {
+			double[] sr, double[] si, double[] metric, int firstSymbol, int endSymbol,
+			BarkerCache cache) {
 		for (int symbol = firstSymbol; symbol < endSymbol; symbol++) {
 			double base = start + symbol * (sampleRateHz / (double)SYMBOL_RATE_HZ);
+			int index = cache == null ? -1 : (int)base - cache.start;
+			boolean cached = index >= 0 && index < (cache == null ? 0 : cache.valid.length);
+			if (cached && cache.valid[index]) {
+				sr[symbol] = cache.real[index]; si[symbol] = cache.imag[index];
+				if (metric != null) metric[symbol] = cache.metric[index];
+				continue;
+			}
 			double energy = 0;
 			for (int chip = 0; chip < 11; chip++) {
 				double position = base + chip * (sampleRateHz / (double)CHIP_RATE_HZ);
@@ -217,8 +247,13 @@ final class WifiDsssAnalyzer {
 				si[symbol] += ci * BARKER[chip];
 				energy += cr * cr + ci * ci;
 			}
-			if (metric != null) metric[symbol] = Math.hypot(sr[symbol], si[symbol])
-					/ Math.sqrt(Math.max(1e-12, energy * 11d));
+			double correlation = metric != null || cached ? Math.hypot(sr[symbol], si[symbol])
+					/ Math.sqrt(Math.max(1e-12, energy * 11d)) : 0d;
+			if (metric != null) metric[symbol] = correlation;
+			if (cached) {
+				cache.real[index] = sr[symbol]; cache.imag[index] = si[symbol];
+				cache.metric[index] = correlation; cache.valid[index] = true;
+			}
 		}
 	}
 

@@ -25,6 +25,26 @@ final class NrLdpcDecoderTest {
 		checkProfileV2(984, 104, 7800, 0, "SET_6", false);
 		checkProfileV2(1120, 120, 9000, 0, "SET_7", false);
 		checkSrsranBg2ReferenceVector();
+		checkCrcMatchWithInvalidParity();
+	}
+
+	private static void checkCrcMatchWithInvalidParity() throws Exception {
+		int tbs = 120, z = 24, b = tbs + 16;
+		int[] block = new int[10 * z];
+		block[2 * z + 2] = 1;
+		appendCrc16(block, tbs);
+		if (!crc16Ok(block, b)) throw new AssertionError("Fixture CRC is invalid");
+		double[] circular = new double[50 * z];
+		Arrays.fill(circular, 100d);
+		for (int bit = 2 * z; bit < b; bit++) circular[bit - 2 * z] = block[bit] == 0 ? 100 : -100;
+		java.lang.reflect.Method method = NrLdpcDecoder.class.getDeclaredMethod("decodeRecovered",
+				double[].class, int.class, int.class, double.class, int.class, boolean.class);
+		method.setAccessible(true);
+		NrLdpcDecoder.Result result = (NrLdpcDecoder.Result)method.invoke(null,
+				circular, tbs, circular.length, 0d, 0, false);
+		if (result.syndromeErrors == 0 || result.crcOk)
+			throw new AssertionError("CRC match with inconsistent LDPC parity was accepted");
+		System.out.println("False CRC with invalid LDPC parity rejected");
 	}
 
 	private static void checkSrsranBg2ReferenceVector() throws Exception {

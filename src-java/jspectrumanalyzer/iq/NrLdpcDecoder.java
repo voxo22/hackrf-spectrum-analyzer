@@ -357,15 +357,15 @@ final class NrLdpcDecoder {
 				updateLayer(soft, checkMessages[row], bg2[row], z);
 			int[] candidate = hardBits(soft, b);
 			int syndrome = syndromeErrors(soft, bg2, z, activeRows);
-			if (crc16Ok(candidate) && (!requireZeroSyndrome || syndrome == 0)
+			if (crc16Ok(candidate) && syndrome == 0
 					&& (requireZeroSyndrome || hasPayloadInformation(candidate,
 							transportBlockBits)))
-				return result(candidate, transportBlockBits, iterations + 1, repetitionAgreement);
+				return result(candidate, transportBlockBits, iterations + 1, repetitionAgreement, syndrome);
 			if (syndrome == 0) break;
 		}
 		int[] bits = hardBits(soft, b);
 		int syndrome = syndromeErrors(soft, bg2, z, activeRows);
-		boolean valid = crc16Ok(bits) && (!requireZeroSyndrome || syndrome == 0)
+		boolean valid = crc16Ok(bits) && syndrome == 0
 				&& (requireZeroSyndrome || hasPayloadInformation(bits, transportBlockBits));
 		byte[] payload = new byte[transportBlockBits / 8];
 		if (valid) for (int i = 0; i < transportBlockBits; i++)
@@ -569,10 +569,10 @@ final class NrLdpcDecoder {
 	}
 
 	private static Result result(int[] bits, int transportBlockBits, int iterations,
-			double repetitionAgreement) {
+			double repetitionAgreement, int syndrome) {
 		byte[] payload = new byte[transportBlockBits / 8];
 		for (int i = 0; i < transportBlockBits; i++) payload[i / 8] |= bits[i] << (7 - (i & 7));
-		return new Result(true, iterations, payload, repetitionAgreement, 0);
+		return new Result(true, iterations, payload, repetitionAgreement, syndrome);
 	}
 
 	private static void updateLayer(double[] soft, double[][] oldMessages, int[] row, int zc) {

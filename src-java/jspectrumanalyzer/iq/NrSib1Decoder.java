@@ -24,7 +24,12 @@ final class NrSib1Decoder {
 		String stage = "message choice";
 		try {
 			if (bits.read(1) != 0 || bits.read(1) != 1) {
-				if (detail != null) detail.append("unexpected BCCH message choice at bit ").append(bits.position);
+				if (detail != null) {
+					detail.append("unexpected BCCH message choice at bit ").append(bits.position)
+							.append("; TB prefix ");
+					for (int i = 0; i < Math.min(8, payload.length); i++)
+						detail.append(String.format(java.util.Locale.US, "%02X", payload[i] & 0xff));
+				}
 				return NrSignalAnalyzer.Sib1Data.EMPTY;
 			}
 

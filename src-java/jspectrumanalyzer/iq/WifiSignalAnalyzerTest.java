@@ -16,7 +16,7 @@ public final class WifiSignalAnalyzerTest {
 
 	private WifiSignalAnalyzerTest() { }
 
-	public static void main(String[] args) {
+	public static void main(String[] args) throws Exception {
 		byte[] iq = createPacket(0xb, 321, 73_000d, .002d);
 		WifiSignalAnalyzer analyzer = new WifiSignalAnalyzer();
 		/* Split inside the preamble to verify streaming overlap handling. */
@@ -52,10 +52,66 @@ public final class WifiSignalAnalyzerTest {
 		assertTrue("6 Mb/s".equals(result16Msps.rate), "16 MS/s rate " + result16Msps.rate);
 		assertTrue(result16Msps.lengthBytes == 417, "16 MS/s length " + result16Msps.lengthBytes);
 		testOfdmBeacon();
+		testSmallBlocks();
+		testCfoAliases();
+		testAllOfdmRates();
+		testNarrowbandInterference();
 		System.out.println("Wi-Fi analyzer tests passed");
 	}
 
-	private static void testOfdmBeacon() {
+	private static void testCfoAliases() {
+		for (double cfo : new double[] {-1_350_000d, 1_350_000d}) {
+			for (boolean conjugated : new boolean[] {false, true}) {
+				byte[] packet = createPacket(0xb, 321, cfo, .001d);
+				if (conjugated) for (int n = 1; n < packet.length; n += 2) packet[n] = (byte)-packet[n];
+				WifiSignalAnalyzer.Result result = new WifiSignalAnalyzer().analyze(packet, packet.length,
+						WifiSignalAnalyzer.SAMPLE_RATE_HZ);
+				assertTrue(result.lSigValid && result.lengthBytes == 321,
+						"CFO alias " + cfo + ", conjugated " + conjugated + ": " + result.state);
+			}
+		}
+	}
+
+	private static void testSmallBlocks() {
+		byte[] packet = createOfdmBeaconPacket(createBeaconPsdu(), 31_000d, .001d);
+		WifiSignalAnalyzer analyzer = new WifiSignalAnalyzer();
+		int frames = 0;
+		for (int at = 0; at < packet.length; at += 400) {
+			byte[] block = java.util.Arrays.copyOfRange(packet, at, Math.min(packet.length, at + 400));
+			analyzer.analyze(2_437_000_000L, block, block.length, WifiSignalAnalyzer.SAMPLE_RATE_HZ);
+			frames += analyzer.takeObservations().size();
+		}
+		assertTrue(frames == 1, "beacon spanning several small blocks: " + frames);
+	}
+
+	private static void testNarrowbandInterference() {
+		byte[] tone = new byte[40_000];
+		for (int n = 0; n < tone.length / 2; n++) {
+			double phase = 2d * Math.PI * .203d * n;
+			tone[2 * n] = (byte)Math.round(30d * Math.cos(phase));
+			tone[2 * n + 1] = (byte)Math.round(30d * Math.sin(phase));
+		}
+		WifiSignalAnalyzer analyzer = new WifiSignalAnalyzer();
+		WifiSignalAnalyzer.Result result = analyzer.analyze(tone, tone.length, WifiSignalAnalyzer.SAMPLE_RATE_HZ);
+		assertTrue(result.detectedPreambles == 0 && analyzer.diagnosticShortRuns() > 0,
+				"narrowband tone identified as an OFDM packet");
+		assertTrue(analyzer.diagnosticBestLtf() == 0d, "tone was not filtered before LTF search");
+	}
+
+	private static void testAllOfdmRates() {
+		int[] codes = {0xb, 0xf, 0xa, 0xe, 0x9, 0xd, 0x8, 0xc};
+		for (int code : codes) {
+			byte[] packet = createOfdmBeaconPacket(createBeaconPsdu(), 31_000d, .0005d, code);
+			WifiSignalAnalyzer analyzer = new WifiSignalAnalyzer();
+			WifiSignalAnalyzer.Result result = analyzer.analyze(2_437_000_000L, packet, packet.length,
+					WifiSignalAnalyzer.SAMPLE_RATE_HZ);
+			java.util.List<WifiSignalAnalyzer.Observation> frames = analyzer.takeObservations();
+			assertTrue(result.lSigValid && frames.size() == 1 && "TestNet".equals(frames.get(0).mac.ssid),
+					"beacon at rate code " + code + " not decoded: " + result.state);
+		}
+	}
+
+	private static void testOfdmBeacon() throws Exception {
 		byte[] psdu = createBeaconPsdu();
 		byte[] packet = createOfdmBeaconPacket(psdu, 31_000d, .001d);
 		WifiSignalAnalyzer analyzer = new WifiSignalAnalyzer();
@@ -71,6 +127,34 @@ public final class WifiSignalAnalyzerTest {
 		assertTrue(frame.channel == 6, "channel " + frame.channel);
 		assertTrue("802.11g".equals(frame.standards), frame.standards);
 		assertTrue("18 Mb/s".equals(frame.maxAdvertisedPhy), frame.maxAdvertisedPhy);
+		WifiSignalAnalyzer.Observation beacon = frames.get(0);
+		javax.swing.SwingUtilities.invokeAndWait(() -> {
+			WifiNetworkTablePanel table = new WifiNetworkTablePanel();
+			table.observe(beacon);
+			table.refresh();
+			assertTrue(table.networkCount() == 1 && "TestNet".equals(table.valueForTest("SSID / requested SSID", 0)),
+					"decoded beacon missing from network table");
+		});
+
+		// The L-SIG is complete in the first block, but the beacon PSDU is not.
+		WifiSignalAnalyzer streaming = new WifiSignalAnalyzer();
+		int split = 1200;
+		byte[] first = java.util.Arrays.copyOfRange(packet, 0, split);
+		byte[] rest = java.util.Arrays.copyOfRange(packet, split, packet.length);
+		WifiSignalAnalyzer.Result partial = streaming.analyze(2_437_000_000L, first, first.length,
+				WifiSignalAnalyzer.SAMPLE_RATE_HZ);
+		assertTrue(partial.lSigValid, "split beacon header missing");
+		assertTrue(streaming.takeObservations().isEmpty(), "incomplete beacon observed");
+		WifiSignalAnalyzer.Result complete = streaming.analyze(2_437_000_000L, rest, rest.length,
+				WifiSignalAnalyzer.SAMPLE_RATE_HZ);
+		frames = streaming.takeObservations();
+		assertTrue(frames.size() == 1 && "TestNet".equals(frames.get(0).mac.ssid),
+				"split beacon not recovered");
+		assertTrue(complete.decodedPackets == 1 && complete.detectedPreambles == 1,
+				"split beacon counted twice");
+		byte[] silence = new byte[1000];
+		streaming.analyze(2_437_000_000L, silence, silence.length, WifiSignalAnalyzer.SAMPLE_RATE_HZ);
+		assertTrue(streaming.takeObservations().isEmpty(), "beacon observed twice");
 	}
 
 	private static byte[] createBeaconPsdu() {
@@ -91,7 +175,14 @@ public final class WifiSignalAnalyzerTest {
 	}
 
 	private static byte[] createOfdmBeaconPacket(byte[] psdu,double cfoHz,double noiseSigma) {
-		int symbols=(16+psdu.length*8+6+23)/24,prefix=96,count=prefix+400+symbols*80+160;
+		return createOfdmBeaconPacket(psdu, cfoHz, noiseSigma, 0xb);
+	}
+
+	private static byte[] createOfdmBeaconPacket(byte[] psdu,double cfoHz,double noiseSigma,int rateCode) {
+		int[] codes={0xb,0xf,0xa,0xe,0x9,0xd,0x8,0xc}, dbpsValues={24,36,48,72,96,144,192,216};
+		int rateIndex=0;while(codes[rateIndex]!=rateCode)rateIndex++;
+		int dbps=dbpsValues[rateIndex], bits=rateIndex<2?1:rateIndex<4?2:rateIndex<6?4:6;
+		int ncbps=48*bits, symbols=(16+psdu.length*8+6+dbps-1)/dbps,prefix=96,count=prefix+400+symbols*80+160;
 		double[] outI=new double[count],outQ=new double[count];Random random=new Random(80212);
 		double[] shortI=new double[16],shortQ=new double[16];
 		for(int n=0;n<16;n++){double phase=2d*Math.PI*random.nextInt(16)/16d;shortI[n]=.11d*Math.cos(phase);shortQ[n]=.11d*Math.sin(phase);}
@@ -100,7 +191,7 @@ public final class WifiSignalAnalyzerTest {
 		for(int carrier=-26;carrier<=26;carrier++)longI[bin(carrier)]=LONG_TRAINING[carrier+26];ifft(longI,longQ);
 		for(int n=0;n<32;n++)copy(outI,outQ,prefix+160+n,longI,longQ,32+n);
 		for(int n=0;n<64;n++){copy(outI,outQ,prefix+192+n,longI,longQ,n);copy(outI,outQ,prefix+256+n,longI,longQ,n);}
-		int[] signalBits=signalBits(0xb,psdu.length),signalCoded=convolutionalEncode(signalBits),signalInterleaved=new int[48];
+		int[] signalBits=signalBits(rateCode,psdu.length),signalCoded=convolutionalEncode(signalBits),signalInterleaved=new int[48];
 		for(int k=0;k<48;k++)signalInterleaved[3*(k&15)+k/16]=signalCoded[k];
 		double[] signalI=new double[64],signalQ=new double[64];
 		for(int n=0;n<48;n++)signalI[bin(DATA_CARRIERS[n])]=signalInterleaved[n]==0?-1d:1d;
@@ -108,17 +199,31 @@ public final class WifiSignalAnalyzerTest {
 		for(int n=0;n<16;n++)copy(outI,outQ,prefix+320+n,signalI,signalQ,48+n);
 		for(int n=0;n<64;n++)copy(outI,outQ,prefix+336+n,signalI,signalQ,n);
 
-		int dataBits=symbols*24;int[] plain=new int[dataBits];
+		int dataBits=symbols*dbps;int[] plain=new int[dataBits];
 		for(int n=0;n<psdu.length;n++)for(int bit=0;bit<8;bit++)plain[16+n*8+bit]=psdu[n]>>>bit&1;
 		int[] scrambled=new int[dataBits];int state=93;
 		for(int n=0;n<dataBits;n++){int feedback=(state>>6^state>>3)&1;scrambled[n]=plain[n]^feedback;state=(state<<1&0x7e)|feedback;}
 		int tail=16+psdu.length*8;for(int n=0;n<6;n++)scrambled[tail+n]=0;
-		int[] coded=convolutionalEncode(scrambled);
+		int[] encoded=convolutionalEncode(scrambled), coded=new int[symbols*ncbps];
+		int[] puncture=dbps*2==ncbps?new int[]{1,1}:dbps*4==ncbps*3?new int[]{1,1,1,0,0,1}:new int[]{1,1,1,0};
+		for(int n=0,j=0;n<encoded.length;n++)if(puncture[n%puncture.length]!=0)coded[j++]=encoded[n];
+		int pilotState=0x7e;
 		for(int symbol=0;symbol<symbols;symbol++){
-			int[] interleaved=new int[48];for(int k=0;k<48;k++)interleaved[3*(k&15)+k/16]=coded[symbol*48+k];
+			int[] interleaved=new int[ncbps];int s=Math.max(bits/2,1);
+			for(int k=0;k<ncbps;k++){int i=ncbps/16*(k%16)+k/16;int j=s*(i/s)+(i+ncbps-16*i/ncbps)%s;interleaved[j]=coded[symbol*ncbps+k];}
 			double[] dataI=new double[64],dataQ=new double[64];
-			for(int n=0;n<48;n++)dataI[bin(DATA_CARRIERS[n])]=interleaved[n]==0?-1d:1d;
-			for(int n=0;n<4;n++)dataI[bin(pilots[n])]=signs[n];ifft(dataI,dataQ);
+			for(int n=0;n<48;n++){
+				int b=bin(DATA_CARRIERS[n]),off=n*bits;
+				if(bits==1)dataI[b]=interleaved[off]==0?-1d:1d;
+				else {double scale=bits==2?Math.sqrt(2):bits==4?Math.sqrt(10):Math.sqrt(42);
+					for(int axis=0;axis<2;axis++){int pos=off+axis*(bits/2),sign=interleaved[pos]==0?-1:1,mag=1;
+						if(bits==4)mag=interleaved[pos+1]==0?3:1;
+						if(bits==6){int b1=interleaved[pos+1],b2=interleaved[pos+2];mag=4+(1-2*b1)*(2+(1-2*b2));}
+						if(axis==0)dataI[b]=sign*mag/scale;else dataQ[b]=sign*mag/scale;}}
+			}
+			int feedback=(pilotState>>6^pilotState>>3)&1, polarity=feedback==0?1:-1;
+			pilotState=(pilotState<<1&0x7e)|feedback;
+			for(int n=0;n<4;n++)dataI[bin(pilots[n])]=signs[n]*polarity;ifft(dataI,dataQ);
 			int start=prefix+400+symbol*80;for(int n=0;n<16;n++)copy(outI,outQ,start+n,dataI,dataQ,48+n);
 			for(int n=0;n<64;n++)copy(outI,outQ,start+16+n,dataI,dataQ,n);
 		}

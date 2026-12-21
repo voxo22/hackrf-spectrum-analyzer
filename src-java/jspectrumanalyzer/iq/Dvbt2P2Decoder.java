@@ -39,7 +39,7 @@ final class Dvbt2P2Decoder {
 		int[] mux=r.l1PostMod==2?new int[]{7,1,3,5,2,4,6,0}:r.l1PostMod==3?new int[]{11,8,5,2,10,7,4,1,9,6,3,0}:new int[]{0};
 		int columns=r.l1PostMod==2?8:r.l1PostMod==3?12:0,rows=columns==0?0:n/columns;
 		int[] inter=new int[n],bits=new int[n];double[] interReliability=new double[n],reliability=new double[n];
-		double norm=r.l1PostMod==2?1/Math.sqrt(10d):1/Math.sqrt(42d),amp2=norm*2,amp4=norm*4;
+		double norm=r.l1PostMod==2?1/Math.sqrt(10d):1/Math.sqrt(42d),amp2=norm*2,amp4=norm*(r.l1PostMod==2?2:4);
 		int w=0,mi=0;
 		for(int i=0;i<n;i++){
 			int cell=1840+i/planes,plane=i%planes;double re=cellsR[cell],im=cellsI[cell],metric;int bit;
@@ -52,10 +52,14 @@ final class Dvbt2P2Decoder {
 			int target=mux[mi]+w;inter[target]=bit;interReliability[target]=metric;mi++;if(mi==mux.length){mi=0;w+=mux.length;}
 		}
 		int[] random=randomizer(n);
-		if(columns==0){for(int i=0;i<n;i++){bits[i]=inter[i];reliability[i]=interReliability[i];if(version>1&&scrambled!=0)bits[i]^=random[i];}}
-		else{int l=0,step=0,size=rows*columns;for(int i=0;i<n;i++){int j=l+step;bits[j]=inter[i];reliability[j]=interReliability[i];if(version>1&&scrambled!=0)bits[j]^=random[j];step+=rows;if(step==size){step=0;l++;}}}
+		if(columns==0){for(int i=0;i<n;i++){bits[i]=inter[i];reliability[i]=interReliability[i];}}
+		else{int l=0,step=0,size=rows*columns;for(int i=0;i<n;i++){int j=l+step;bits[j]=inter[i];reliability[j]=interReliability[i];step+=rows;if(step==size){step=0;l++;}}}
 		int protectedBits=r.l1PostInfoSize+32;if(protectedBits<33||protectedBits>bits.length)return;
-		if(crcMismatch(bits,r.l1PostInfoSize)!=0&&!recoverPostCrc(bits,reliability,protectedBits))return;
+		int[] transmittedBits=bits.clone();if(version>1&&scrambled!=0)for(int i=0;i<n;i++)bits[i]^=random[i];
+		if(crcMismatch(bits,r.l1PostInfoSize)!=0){int[] recovered=r.l1Code==0&&r.l1Fec==0?Dvbt2L1PostFec.decode(transmittedBits,reliability,protectedBits,r.l1PostMod):null;
+			if(recovered!=null){if(version>1&&scrambled!=0)for(int i=0;i<protectedBits;i++)recovered[i]^=random[i];if(crcMismatch(recovered,r.l1PostInfoSize)==0)System.arraycopy(recovered,0,bits,0,protectedBits);}
+			if(crcMismatch(bits,r.l1PostInfoSize)!=0&&!recoverPostCrc(bits,reliability,protectedBits))return;
+		}
 		r.l1PostValid=true;r.subSlicesPerFrame=read(bits,0,15);r.numPlp=read(bits,15,8);int numAux=read(bits,23,4),plp=70+(numRf-1)*35+s2Field2*34;r.numAux=numAux;r.auxConfigRfu=read(bits,27,8);
 		if(numRf>0&&70<=protectedBits){r.rfIndex=read(bits,35,3);r.rfFrequency=readLong(bits,38,32);}
 		int fefStart=70+(numRf-1)*35;if(s2Field2!=0&&fefStart+34<=protectedBits){r.fefType=read(bits,fefStart,5);r.fefLength=read(bits,fefStart+5,22);r.fefInterval=read(bits,fefStart+27,8);}

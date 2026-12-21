@@ -5,7 +5,7 @@ import java.util.Locale;
 
 /** Command-line probe for checking real Wi-Fi IQ recordings. */
 final class WifiProbe {
-	private static final int BLOCK_MILLIS = 50;
+	private static final int BLOCK_MILLIS = 10;
 
 	private WifiProbe() { }
 
@@ -42,8 +42,13 @@ final class WifiProbe {
 				}
 				bestShort = Math.max(bestShort, bestShortCorrelation(iq));
 				long analyzeStarted = System.nanoTime();
-				WifiSignalAnalyzer.Result result = analyzer.analyze(iq, iq.length, rate);
+				WifiSignalAnalyzer.Result result = analyzer.analyze(replay.getCenterFrequencyHz(), iq, iq.length, rate);
 				analyzeNanos += System.nanoTime() - analyzeStarted;
+				for (WifiSignalAnalyzer.Observation observation : analyzer.takeObservations()) {
+					WifiMacFrame frame = observation.mac;
+					System.out.println(String.format(Locale.US, "  %s %s BSSID %s SSID '%s' channel %d",
+							observation.rate, frame.frameType, frame.bssid, frame.ssid, frame.channel));
+				}
 				if (result.detectedPreambles != lastDetected || result.decodedPackets != lastDecoded) {
 					System.out.println(String.format(Locale.US,
 							"%7.1f ms preambles %d decoded %d: %s, LTF %.1f%% CFO %+.1f kHz SNR %.1f dB EVM %.1f%% %s %d B",

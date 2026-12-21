@@ -68,9 +68,11 @@ final class Dvbt2P1Decoder {
 			re[n]=(iq[a*2]*(1-f)+iq[(a+1)*2]*f)/128d; im[n]=(iq[a*2+1]*(1-f)+iq[(a+1)*2+1]*f)/128d; }
 		double[] bRe=new double[count],bIm=new double[count],cRe=new double[count],cIm=new double[count];
 		double angleStep=Math.PI/(2d*1024d);
-		for(int n=0;n<count;n++){double angle=n*angleStep,shRe=re[n]*Math.sin(angle)-im[n]*Math.cos(angle),shIm=re[n]*Math.cos(angle)+im[n]*Math.sin(angle);
+		double stepSin=Math.sin(angleStep),stepCos=Math.cos(angleStep),delaySin=Math.sin(C*angleStep),delayCos=Math.cos(C*angleStep),sin=0,cos=1;
+		for(int n=0;n<count;n++){double shRe=re[n]*sin-im[n]*cos,shIm=re[n]*cos+im[n]*sin;
 			if(n>=B){bRe[n]=shRe*re[n-B]+shIm*im[n-B];bIm[n]=shIm*re[n-B]-shRe*im[n-B];}
-			if(n>=C){double oldAngle=(n-C)*angleStep,oldRe=re[n-C]*Math.sin(oldAngle)-im[n-C]*Math.cos(oldAngle),oldIm=re[n-C]*Math.cos(oldAngle)+im[n-C]*Math.sin(oldAngle);cRe[n]=re[n]*oldRe+im[n]*oldIm;cIm[n]=im[n]*oldRe-re[n]*oldIm;}}
+			if(n>=C){double oldSin=sin*delayCos-cos*delaySin,oldCos=cos*delayCos+sin*delaySin,oldRe=re[n-C]*oldSin-im[n-C]*oldCos,oldIm=re[n-C]*oldCos+im[n-C]*oldSin;cRe[n]=re[n]*oldRe+im[n]*oldIm;cIm[n]=im[n]*oldRe-re[n]*oldIm;}
+			double next=sin*stepCos+cos*stepSin;cos=cos*stepCos-sin*stepSin;sin=next;}
 		runningInPlace(bRe,B);runningInPlace(bIm,B);runningInPlace(cRe,C);runningInPlace(cIm,C);
 		double[] score=new double[count];double mean=0;int meanCount=0;
 		for(int n=2*B;n<count;n++){int delayed=n-2*B;double bp=bRe[n]*bRe[n]+bIm[n]*bIm[n],cp=cRe[delayed]*cRe[delayed]+cIm[delayed]*cIm[delayed];score[n]=Math.sqrt(bp*cp)/(B*(double)C+1e-12);mean+=score[n];meanCount++;}
@@ -130,9 +132,16 @@ final class Dvbt2P1Decoder {
 		String[] modes={"2K","8K","4K","1K","16K","32K","8K T2-GI","32K T2-GI"};
 		return new Decoded(s1,s2,modes[s2>>1],start,shift,p1Points(re,im,shift));
 	}
-	/* Match the C receiver's P1 plot exactly: raw FFT values on the 384
-	 * active P1 carriers, not normalized differential products. */
+	/* Raw FFT values on the 384 active P1 carriers. */
 	private float[] p1Points(double[] re,double[] im,int shift){float[] points=new float[ACTIVE.length*2];int out=0;for(int carrier:ACTIVE){int bin=(shift+carrier+A/2)&(A-1);points[out++]=(float)re[bin];points[out++]=(float)im[bin];}return points;}
+	/** OnAir P1 telemetry: descramble carriers, then form adjacent products. */
+	static float[] differentialPoints(float[] in){
+		if(in.length!=ACTIVE.length*2)return new float[0];float[] out=new float[(ACTIVE.length-1)*2];double energy=0;int sr=0x4e46,previousSign=0;
+		for(int n=0;n<ACTIVE.length;n++){int bit=(sr^(sr>>1))&1,sign=bit==0?1:-1;sr>>=1;if(bit!=0)sr|=0x4000;
+			if(n>0){double ar=in[2*n-2],ai=in[2*n-1],br=in[2*n],bi=in[2*n+1];float dr=(float)((br*ar+bi*ai)*sign*previousSign),di=(float)((bi*ar-br*ai)*sign*previousSign);out[2*n-2]=dr;out[2*n-1]=di;energy+=Math.hypot(dr,di);}previousSign=sign;}
+		double scale=(ACTIVE.length-1)/Math.max(1e-12,energy);for(int i=0;i<out.length;i++)out[i]*=scale;
+		return out;
+	}
 
 	private void fft(double[] real,double[] imag){int size=real.length;for(int i=1,j=0;i<size;i++){int bit=size>>1;for(;(j&bit)!=0;bit>>=1)j^=bit;j^=bit;if(i<j){double v=real[i];real[i]=real[j];real[j]=v;v=imag[i];imag[i]=imag[j];imag[j]=v;}}for(int len=2;len<=size;len<<=1){double angle=-2*Math.PI/len,cr=Math.cos(angle),ci=Math.sin(angle);for(int st=0;st<size;st+=len){double wr=1,wi=0;for(int j=0;j<len/2;j++){int x=st+j,y=x+len/2;double yr=real[y]*wr-imag[y]*wi,yi=real[y]*wi+imag[y]*wr;real[y]=real[x]-yr;imag[y]=imag[x]-yi;real[x]+=yr;imag[x]+=yi;double nr=wr*cr-wi*ci;wi=wr*ci+wi*cr;wr=nr;}}}}
 

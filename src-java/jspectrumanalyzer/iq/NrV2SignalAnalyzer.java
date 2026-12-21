@@ -431,10 +431,14 @@ final class NrV2SignalAnalyzer {
 			cellDecoders.put(decoded.pci, cellDecoder);
 		}
 		NrSignalAnalyzer.Result result = cellDecoder.resultFromCandidate(decoded);
-		retained.put(result.pci, merge(result, retained.get(result.pci)));
+		NrSignalAnalyzer.Result previous = retained.get(result.pci);
+		// Background decoding uses an older capture; keep the latest acquisition level.
+		if (previous != null && !Double.isNaN(previous.levelDbfs))
+			result.levelDbfs = previous.levelDbfs;
+		retained.put(result.pci, merge(result, previous));
 	}
 
-	private static NrSignalAnalyzer.Result merge(NrSignalAnalyzer.Result current,
+	static NrSignalAnalyzer.Result merge(NrSignalAnalyzer.Result current,
 			NrSignalAnalyzer.Result previous) {
 		if (previous == null) return current;
 		NrSignalAnalyzer.MibData mib = current.mib.valid ? current.mib : previous.mib;
@@ -443,32 +447,41 @@ final class NrV2SignalAnalyzer {
 		current = current.withMeasurements(mib, sib1, load);
 		if (!current.dmrsConfirmed && previous.dmrsConfirmed)
 			current = withDmrs(current, previous);
-		/* Acquisition-only updates have no PDCCH survey. Keep a real earlier
-		 * CORESET measurement even if neither pass has decoded a DCI yet. */
-		if (current.pdcch.slot < 0 && previous.pdcch.slot >= 0)
+		if (Double.isNaN(current.levelDbfs)) current.levelDbfs = previous.levelDbfs;
+		// Retain the furthest decoded control/data stage independently of fresh RF measurements.
+		if (pdcchRank(previous.pdcch) > pdcchRank(current.pdcch))
 			current = withPdcch(current, previous.pdcch);
-		/* Preserve a previous CRC-valid control/data decode while the next block
-		 * refreshes only the acquisition measurements. */
-		return rank(previous) > rank(current) ? previous : current;
+		return current;
+	}
+
+	private static int pdcchRank(NrPdcchDecoder.Survey pdcch) {
+		if (pdcch.pdsch.transportBlock.crcOk) return 4;
+		if (pdcch.pdsch.demodulated) return 3;
+		if (pdcch.dci.valid) return 2;
+		return pdcch.slot >= 0 ? 1 : 0;
 	}
 
 	private static NrSignalAnalyzer.Result withDmrs(NrSignalAnalyzer.Result r,
 			NrSignalAnalyzer.Result confirmed) {
-		return new NrSignalAnalyzer.Result(r.detected, r.pci, r.nid1, r.nid2,
+		NrSignalAnalyzer.Result copy = new NrSignalAnalyzer.Result(r.detected, r.pci, r.nid1, r.nid2,
 				r.pssCorrelation, r.sssCorrelation, r.sample, r.freqOffsetHz,
 				r.iqOrientation, r.quality, r.state, r.candidates, true,
 				confirmed.dmrsCorrelation, confirmed.secondDmrsCorrelation,
 				confirmed.iBarSsb, confirmed.dmrsBursts, r.mib, r.sib1, r.load,
 				r.pdcch, r.ssbSubcarrierSpacingKhz);
+		copy.levelDbfs = r.levelDbfs;
+		return copy;
 	}
 
 	private static NrSignalAnalyzer.Result withPdcch(NrSignalAnalyzer.Result r,
 			NrPdcchDecoder.Survey pdcch) {
-		return new NrSignalAnalyzer.Result(r.detected, r.pci, r.nid1, r.nid2,
+		NrSignalAnalyzer.Result copy = new NrSignalAnalyzer.Result(r.detected, r.pci, r.nid1, r.nid2,
 				r.pssCorrelation, r.sssCorrelation, r.sample, r.freqOffsetHz,
 				r.iqOrientation, r.quality, r.state, r.candidates, r.dmrsConfirmed,
 				r.dmrsCorrelation, r.secondDmrsCorrelation, r.iBarSsb, r.dmrsBursts,
 				r.mib, r.sib1, r.load, pdcch, r.ssbSubcarrierSpacingKhz);
+		copy.levelDbfs = r.levelDbfs;
+		return copy;
 	}
 
 	private static int rank(NrSignalAnalyzer.Result result) {

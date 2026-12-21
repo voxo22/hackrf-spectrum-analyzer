@@ -334,16 +334,21 @@ final class DvbtSignalAnalyzer {
 
 	static final class Result {
 		final float[] points; final double quality, merDb, cpCorrelation, pilotCoherence, frequencyCorrectionHz;
+		final float[] pilotPoints;
 		final String fftMode, guard, modulation, codeRate, state;
 		Result(float[] p,double q,double m,double cp,double pc,double f,String fm,String g,String mod,String cr,String s) {
+			this(p, q, m, cp, pc, f, fm, g, mod, cr, s, new float[0]);
+		}
+		Result(float[] p,double q,double m,double cp,double pc,double f,String fm,String g,String mod,String cr,String s,float[] pilots) {
 			points=p;quality=q;merDb=m;cpCorrelation=cp;pilotCoherence=pc;frequencyCorrectionHz=f;fftMode=fm;guard=g;modulation=mod;codeRate=cr;state=s;
+			pilotPoints=pilots;
 		}
 		static Result empty(String state) { return new Result(new float[0],0,0,0,0,0,"--","--","--","--",state); }
 
 		Result withSignalling(Result signalling) {
 			if (signalling == null || "--".equals(signalling.codeRate)) return this;
 			return new Result(points, quality, merDb, cpCorrelation, pilotCoherence, frequencyCorrectionHz,
-					signalling.fftMode, signalling.guard, signalling.modulation, signalling.codeRate, state);
+					signalling.fftMode, signalling.guard, signalling.modulation, signalling.codeRate, state, pilotPoints);
 		}
 	}
 }

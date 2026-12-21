@@ -69,6 +69,7 @@ final class NrSignalAnalyzer {
 			if (candidate.pci >= 0 && (candidate.sssCorrelation < 0.38
 					|| candidate.pssCorrelation < 0.40))
 				candidate = decodePbchDmrs(resampled[0], resampled[1], candidate, config);
+			candidate.levelDbfs = estimateCellLevel(resampled[0], resampled[1], candidate, config);
 			if (candidate.pci < 0 || candidate.sssCorrelation >= 0.38
 					&& candidate.pssCorrelation >= 0.40
 					|| candidate.dmrsConfirmed) decoded.add(candidate);
@@ -207,6 +208,39 @@ final class NrSignalAnalyzer {
 		int pci = best >= sssThreshold && best >= second * separation
 				? 3 * bestNid1 + candidate.nid2 : -1;
 		return candidate.withSss(pci, bestNid1, best, second, bestDelta, bestRepeats);
+	}
+
+	/** Coherent SSS power estimate, using the PSS to correct per-bin channel phase.
+	 * This is a relative, uncalibrated cell signal level, not channel RSSI in dBm. */
+	private static double estimateCellLevel(double[] inI, double[] inQ,
+			PssSurveyCandidate cell, SurveyConfig config) {
+		if (cell.pci < 0 || cell.rawNid1 < 0) return Double.NaN;
+		int period = config.sampleRateHz / 50;
+		int spacing = 2 * (SURVEY_FFT + config.cpSamples);
+		double omega = cell.cfoHz * 2d * Math.PI / config.sampleRateHz;
+		double sum = 0; int count = 0;
+		for (int repeat = -3; repeat <= 3; repeat++) {
+			int at = cell.sample + repeat * period + cell.sssTimingDelta;
+			if (at < 0 || at + spacing + SURVEY_FFT > inI.length) continue;
+			double[][] pss = surveyBins(inI, inQ, at, cell.sample, omega, cell.iqOrientation, cell.centerBin);
+			double[][] sss = surveyBins(inI, inQ, at + spacing, cell.sample, omega, cell.iqOrientation, cell.centerBin);
+			double cr = 0, ci = 0; int used = 0;
+			for (int n = 0; n < PSS_LENGTH; n++) {
+				double hr = pss[0][n] * PSS_SEQUENCES[cell.nid2][n];
+				double hi = pss[1][n] * PSS_SEQUENCES[cell.nid2][n];
+				double magnitude = Math.hypot(hr, hi);
+				if (magnitude < 1e-12) continue;
+				int sign = SSS_SEQUENCES[cell.nid2][cell.rawNid1][n];
+				cr += sign * (sss[0][n] * hr + sss[1][n] * hi) / magnitude;
+				ci += sign * (sss[1][n] * hr - sss[0][n] * hi) / magnitude;
+				used++;
+			}
+			if (used > 0) {
+				sum += (cr * cr + ci * ci) * PSS_LENGTH / (used * (double)used * SURVEY_FFT * SURVEY_FFT);
+				count++;
+			}
+		}
+		return count == 0 || sum <= 0 ? Double.NaN : 10d * Math.log10(sum / count);
 	}
 
 	private static PssSurveyCandidate decodePbchDmrs(double[] inI, double[] inQ,
@@ -486,13 +520,15 @@ final class NrSignalAnalyzer {
 				: detected ? "5G NR PSS + SSS decoded"
 				: primary.pssCorrelation >= 0.45 && survey.candidates.get(0).periodicRepeats >= 2
 						? "5G NR PSS detected" : "Possible 5G NR PSS";
-		return new Result(detected, primary.pci, primary.nid1, primary.nid2,
+		Result result = new Result(detected, primary.pci, primary.nid1, primary.nid2,
 				primary.pssCorrelation, primary.sssCorrelation, primary.sample, primary.freqOffsetHz,
 				primary.iqOrientation, quality, state, Collections.unmodifiableList(candidates),
 				surveyPrimary.dmrsConfirmed, surveyPrimary.dmrsCorrelation,
 				surveyPrimary.secondDmrsCorrelation, surveyPrimary.iBarSsb, surveyPrimary.dmrsBursts,
 				surveyPrimary.mib, sib1, surveyPrimary.load, pdcch,
 				surveyPrimary.ssbSubcarrierSpacingKhz);
+		result.levelDbfs = surveyPrimary.levelDbfs;
+		return result;
 	}
 
 	private static double[][] resample(byte[] iq, int inputSamples, int inputRate, int outputRate) {
@@ -624,6 +660,7 @@ final class NrSignalAnalyzer {
 		final MibData mib;
 		final NrPdcchDecoder.Survey pdcch;
 		LoadData load = LoadData.EMPTY;
+		double levelDbfs = Double.NaN;
 		PssSurveyCandidate(int nid2, double pssCorrelation, double cpCorrelation, int sample,
 				int freqOffsetHz, int iqOrientation, double cfoHz, int periodicRepeats,
 				double periodicCorrelation, int centerBin, int pci, int rawNid1,
@@ -662,63 +699,68 @@ final class NrSignalAnalyzer {
 			this.surveyCpSamples = surveyCpSamples;
 		}
 		PssSurveyCandidate withSampleOffset(int offset) {
-			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample + offset,
+			return copyLevel(new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample + offset,
 					freqOffsetHz, iqOrientation, cfoHz, periodicRepeats, periodicCorrelation,
 					centerBin, pci, rawNid1, sssCorrelation, secondSssCorrelation,
 					sssTimingDelta, sssRepeats, dmrsConfirmed, iBarSsb, dmrsCorrelation,
 					secondDmrsCorrelation, dmrsBursts, pbchCrcOk, pbchEvm, mib, pdcch,
-					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples));
 		}
 		/** Rebase a v2 SI capture after its IQ has been mixed to a new center. */
 		PssSurveyCandidate withCenterBin(int newCenterBin, int newFreqOffsetHz) {
-			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample,
+			return copyLevel(new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample,
 					newFreqOffsetHz, iqOrientation, cfoHz, periodicRepeats, periodicCorrelation,
 					newCenterBin, pci, rawNid1, sssCorrelation, secondSssCorrelation,
 					sssTimingDelta, sssRepeats, dmrsConfirmed, iBarSsb, dmrsCorrelation,
 					secondDmrsCorrelation, dmrsBursts, pbchCrcOk, pbchEvm, mib, pdcch,
-					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples));
 		}
 		PssSurveyCandidate withSsbIndex(int index) {
-			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample,
+			return copyLevel(new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample,
 					freqOffsetHz, iqOrientation, cfoHz, periodicRepeats, periodicCorrelation,
 					centerBin, pci, rawNid1, sssCorrelation, secondSssCorrelation,
 					sssTimingDelta, sssRepeats, dmrsConfirmed, index, dmrsCorrelation,
 					secondDmrsCorrelation, dmrsBursts, pbchCrcOk, pbchEvm, mib, pdcch,
-					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples));
 		}
 		PssSurveyCandidate withSss(int decodedPci, int nid1, double score, double second,
 				int timingDelta, int repeats) {
-			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
+			return copyLevel(new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
 					iqOrientation, cfoHz, periodicRepeats, periodicCorrelation, centerBin, decodedPci,
 					nid1, score, second, timingDelta, repeats, false, -1, 0, 0, 0,
 					false, 0, MibData.EMPTY, NrPdcchDecoder.Survey.EMPTY,
-					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples));
 		}
 		PssSurveyCandidate withDmrs(boolean confirmed, int barSsb, double score, double second,
 				int bursts) {
-			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
+			return copyLevel(new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
 					iqOrientation, cfoHz, periodicRepeats, periodicCorrelation, centerBin, pci,
 					rawNid1, sssCorrelation, secondSssCorrelation, sssTimingDelta, sssRepeats,
 					confirmed, barSsb, score, second, bursts, false, 0, MibData.EMPTY,
 					NrPdcchDecoder.Survey.EMPTY,
-					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples));
 		}
 		PssSurveyCandidate withPbch(NrPbchDecoder.Decoded decoded) {
-			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
+			return copyLevel(new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
 					iqOrientation, cfoHz, periodicRepeats, periodicCorrelation, centerBin, pci,
 					rawNid1, sssCorrelation, secondSssCorrelation, sssTimingDelta, sssRepeats,
 					dmrsConfirmed, iBarSsb, dmrsCorrelation, secondDmrsCorrelation, dmrsBursts,
 					decoded.crcOk, decoded.evm, decoded.mib, pdcch,
-					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples));
 		}
 		PssSurveyCandidate withPdcch(NrPdcchDecoder.Survey decoded) {
-			return new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
+			return copyLevel(new PssSurveyCandidate(nid2, pssCorrelation, cpCorrelation, sample, freqOffsetHz,
 					iqOrientation, cfoHz, periodicRepeats, periodicCorrelation, centerBin, pci,
 					rawNid1, sssCorrelation, secondSssCorrelation, sssTimingDelta, sssRepeats,
 					dmrsConfirmed, iBarSsb, dmrsCorrelation, secondDmrsCorrelation, dmrsBursts,
 					pbchCrcOk, pbchEvm, mib, decoded,
-					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples);
+					ssbSubcarrierSpacingKhz, surveySampleRateHz, surveyCpSamples));
 		}
+		private PssSurveyCandidate copyLevel(PssSurveyCandidate copy) {
+			copy.levelDbfs = levelDbfs;
+			return copy;
+		}
+
 	}
 
 	static final class PssSurvey {
@@ -841,6 +883,7 @@ final class NrSignalAnalyzer {
 
 	static final class Result {
 		final boolean detected;
+		double levelDbfs = Double.NaN;
 		final int pci, nid1, nid2, sample, freqOffsetHz, iqOrientation;
 		final int iBarSsb, dmrsBursts;
 		final double pssCorrelation, sssCorrelation, quality, dmrsCorrelation, secondDmrsCorrelation;
@@ -889,13 +932,15 @@ final class NrSignalAnalyzer {
 			return withMeasurements(decodedMib, decodedSib1, load);
 		}
 		Result withMeasurements(MibData decodedMib, Sib1Data decodedSib1, LoadData decodedLoad) {
-			return new Result(detected, pci, nid1, nid2, pssCorrelation, sssCorrelation, sample,
+			Result result = new Result(detected, pci, nid1, nid2, pssCorrelation, sssCorrelation, sample,
 					freqOffsetHz, iqOrientation, quality, state, candidates, dmrsConfirmed,
 					dmrsCorrelation, secondDmrsCorrelation, iBarSsb, dmrsBursts,
 					decodedMib == null ? MibData.EMPTY : decodedMib,
 					decodedSib1 == null ? Sib1Data.EMPTY : decodedSib1,
 					decodedLoad == null ? LoadData.EMPTY : decodedLoad, pdcch,
 					ssbSubcarrierSpacingKhz);
+			result.levelDbfs = levelDbfs;
+			return result;
 		}
 	}
 }
