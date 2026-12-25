@@ -22,9 +22,7 @@ public final class Dvbt2ReceiverUpdateTest {
 					Dvbt2Receiver.View view = receiver.view();
 					if (submitted && "Constellation tracking".equals(view.state) && view.data.length > 100 && view.data != previous) {
 						if (view.p1.length == 0 || view.p2.length == 0) throw new AssertionError("missing constellations");
-						double error=0,energy=0,normalization=Math.sqrt(170);
-						for(float component:view.data){double scaled=component*normalization;double nearest=Math.max(-15,Math.min(15,2*Math.rint((scaled-1)/2)+1));double delta=component-nearest/normalization;error+=delta*delta;energy+=component*component;}
-						if(10*Math.log10(energy/error)<25)throw new AssertionError("degraded PLP constellation");
+						if(Dvbt2ReceiverRecordingTest.mer256(view.data,receiver.parameters().plpRotation!=0)<25)throw new AssertionError("degraded PLP constellation");
 						previous = view.data;
 						System.out.printf(java.util.Locale.US, "DVB-T2 capture %d: %.0f ms%n", capture + 1, (System.nanoTime() - start) / 1e6);
 						break;

@@ -19,9 +19,7 @@ public final class Dvbt2ReceiverRecordingTest {
 					double l1Mer=10*Math.log10(l1Energy/l1Error);if(l1Mer<20)throw new AssertionError("L1-post constellation MER: "+l1Mer);
 					System.out.printf(java.util.Locale.US,"L1-post constellation MER %.1f dB%n",l1Mer);
 					if(!"256-QAM".equals(view.modulation))throw new AssertionError("reference modulation: "+view.modulation);
-					double error=0,energy=0,normalization=Math.sqrt(170);
-					for(float component:view.data){double scaled=component*normalization;double nearest=Math.max(-15,Math.min(15,2*Math.rint((scaled-1)/2)+1));double delta=component-nearest/normalization;error+=delta*delta;energy+=component*component;}
-					double mer=10*Math.log10(energy/error);if(mer<25)throw new AssertionError("PLP constellation MER: "+mer);
+					double mer=mer256(view.data,receiver.parameters().plpRotation!=0);if(mer<25)throw new AssertionError("PLP constellation MER: "+mer);
 					System.out.printf(java.util.Locale.US,"PLP constellation MER %.1f dB%n",mer);
 					System.out.println("DVB-T2 signalling and constellations OK");
 					return;}
@@ -29,5 +27,11 @@ public final class Dvbt2ReceiverRecordingTest {
 			}
 			throw new AssertionError("DVB-T2 replay: "+receiver.view().state);
 		}
+	}
+	static double mer256(float[] points,boolean rotated){
+		double angle=rotated?Math.toRadians(3.576334375):0,cos=Math.cos(angle),sin=Math.sin(angle),error=0,energy=0,normalization=Math.sqrt(170);
+		for(int i=0;i+1<points.length;i+=2){double re=points[i]*cos+points[i+1]*sin,im=points[i+1]*cos-points[i]*sin;
+			for(double component:new double[]{re,im}){double scaled=component*normalization,nearest=Math.max(-15,Math.min(15,2*Math.rint((scaled-1)/2)+1));double delta=component-nearest/normalization;error+=delta*delta;energy+=component*component;}}
+		return 10*Math.log10(energy/error);
 	}
 }

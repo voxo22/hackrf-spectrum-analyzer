@@ -49,7 +49,7 @@ final class PersistentTableLayout {
 		try{
 			String savedOrder=properties.getProperty(prefix+"columnOrder");
 			String savedWidths=properties.getProperty(prefix+"columnWidths");
-			int[] order=parseIntList(savedOrder,columnCount),widths=parseIntList(savedWidths,columnCount);
+			int[] order=parseOrder(savedOrder),widths=parseWidths(savedWidths);
 			if((savedOrder!=null&&!validOrder(order))||(savedWidths!=null&&widths==null)){defaultSort.run();return;}
 			if(validOrder(order))for(int target=0;target<order.length;target++){
 				int current=table.convertColumnIndexToView(order[target]);
@@ -107,6 +107,20 @@ final class PersistentTableLayout {
 	private static int[] parseIntList(String value,int count){if(value==null)return null;String[] parts=value.split(",",-1);
 		if(parts.length!=count)return null;int[] parsed=new int[count];try{for(int n=0;n<count;n++)parsed[n]=Integer.parseInt(parts[n]);}
 		catch(NumberFormatException invalid){return null;}return parsed;}
+	private int[] parseOrder(String value){
+		if(value==null)return null;int count=value.split(",",-1).length;
+		if(count>columnCount)return null;int[] old=parseIntList(value,count);if(old==null)return null;
+		boolean[] seen=new boolean[columnCount];for(int index:old){if(index<0||index>=count||seen[index])return null;seen[index]=true;}
+		int[] order=new int[columnCount];System.arraycopy(old,0,order,0,count);
+		for(int index=count;index<columnCount;index++)order[index]=index;return order;
+	}
+	private int[] parseWidths(String value){
+		if(value==null)return null;int count=value.split(",",-1).length;
+		if(count>columnCount)return null;int[] old=parseIntList(value,count);if(old==null)return null;
+		int[] widths=new int[columnCount];System.arraycopy(old,0,widths,0,count);
+		for(int index=count;index<columnCount;index++)widths[index]=table.getColumnModel().getColumn(table.convertColumnIndexToView(index)).getPreferredWidth();
+		return widths;
+	}
 	private boolean validOrder(int[] order){if(order==null||order.length!=columnCount)return false;boolean[] seen=new boolean[columnCount];
 		for(int modelColumn:order){if(modelColumn<0||modelColumn>=seen.length||seen[modelColumn])return false;seen[modelColumn]=true;}return true;}
 	private List<RowSorter.SortKey> parseSortKeys(String value){if(value==null)return null;if(value.length()==0)return Collections.emptyList();

@@ -80,13 +80,13 @@ final class WifiNetworkDetailsFrame extends JFrame {
 		boolean client = "Client".equals(network.role);
 		status.setText(network.displaySsid() + "  -  " + network.bssid + "  -  " + network.role
 				+ "  -  session data from CRC-valid frames");
-		add("Role", network.role, client ? "Client observed transmitting Probe Request frames."
+		add("Role", network.role, client ? "Client identified from transmitted Wi-Fi frames."
 				: "Access point identified by Beacon or Probe Response frames.");
 		add(client ? "Requested SSIDs" : "SSID", network.displaySsid(), client
 				? "Names requested by this client; <any network> denotes a wildcard scan."
 				: "Network name advertised by the selected access point.");
 		add(client ? "Client MAC" : "BSSID", network.bssid, client
-				? "Source address carried by this client's Probe Requests."
+				? "Source address carried by this client's transmitted frames."
 				: "MAC address identifying the selected basic service set.");
 		add("MAC address type", network.addressType,
 				"Locally administered addresses are commonly randomized and have no reliable OUI owner.");
@@ -97,26 +97,26 @@ final class WifiNetworkDetailsFrame extends JFrame {
 				"Received level of the latest decoded frame; relative to receiver full scale.");
 		if (client) {
 			add("Observed channel", network.channel <= 0 ? "--" : Integer.toString(network.channel),
-					"Channel on which this client Probe Request was received.");
-			add("PHY observed", network.phyText(), "Physical layers used by decoded Probe Requests.");
+					"Channel associated with the latest decoded client frame.");
+			add("PHY observed", network.phyText(), "Physical layers used by decoded client frames.");
 			add("Standards/capabilities", network.standards,
-					"Generations inferred from capability elements carried by Probe Requests.");
+					"Generations inferred from capability elements in client management frames.");
 			add("Maximum advertised PHY", network.maxAdvertisedPhy,
-					"Client capability advertised in Probe Requests when available.");
+					"Client capability advertised in management frames when available.");
 			add("Channel capability", network.channelCapability, "Channel widths advertised by the client.");
-			add("WPS", network.wps, "WPS information carried by client Probe Requests.");
+			add("WPS", network.wps, "WPS information carried by client management frames.");
 			add("WPS manufacturer", network.manufacturer, "Manufacturer advertised by WPS; may be unavailable.");
 			add("Model", network.modelName, "Model advertised by WPS; may be unavailable.");
 			add("Model number", network.modelNumber, "Model number advertised by WPS; may be unavailable.");
 			add("Device name", network.deviceName, "Device name advertised by WPS; may be unavailable.");
 			add("Legacy supported rates", network.supportedRates, "Legacy rates advertised by the client.");
-			add("Latest PHY / rate", network.rate, "PHY and rate of the latest decoded Probe Request.");
+			add("Latest PHY / rate", network.rate, "PHY and rate of the latest decoded client frame.");
 			add("Probe requests", Long.toString(network.probeRequests), "CRC-valid Probe Requests observed this session.");
 			add("Recent probe rate", String.format(Locale.US, "%.1f /min", network.probesPerMinute(System.currentTimeMillis())),
 					"Observed Probe Requests in the most recent 60-second window.");
-			add("Observed frame bytes", Long.toString(network.observedBytes), "Bytes in decoded Probe Requests only.");
+			add("Observed frame bytes", Long.toString(network.observedBytes), "Bytes in decoded client frames.");
 			add("First seen", age(network.firstSeenMillis), "Elapsed time since this client first appeared.");
-			add("Last seen", age(network.lastSeenMillis), "Elapsed time since the latest Probe Request.");
+			add("Last seen", age(network.lastSeenMillis), "Elapsed time since the latest client frame.");
 			return;
 		}
 		add("Advertised channel", network.channel <= 0 ? "--" : Integer.toString(network.channel),

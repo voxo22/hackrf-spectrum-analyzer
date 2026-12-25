@@ -9,29 +9,29 @@ import java.util.Set;
 
 /** Parsed, non-payload IEEE 802.11 MAC and management information. */
 final class WifiMacFrame {
-	final boolean fcsValid;
+	final boolean fcsValid, toDs, fromDs;
 	final int type, subtype, lengthBytes;
 	final String frameClass, frameType, ssid, bssid, source, destination, transmitter;
-	final int channel, beaconIntervalTu, stationCount;
+	final int channel, advertisedChannel, beaconIntervalTu, stationCount;
 	final long timestampTsfMicros;
 	final String security, supportedRates, standards, maxAdvertisedPhy;
 	final String channelWidth, channelCapability, wps, country, channelRange;
 	final String manufacturer, modelName, modelNumber, deviceName;
 	final double channelUtilizationPercent;
 
-	private WifiMacFrame(boolean fcsValid, int type, int subtype, int lengthBytes,
+	private WifiMacFrame(boolean fcsValid, boolean toDs, boolean fromDs, int type, int subtype, int lengthBytes,
 			String frameClass, String frameType, String ssid, String bssid,
-			String source, String destination, String transmitter, int channel, int beaconIntervalTu,
+			String source, String destination, String transmitter, int channel, int advertisedChannel, int beaconIntervalTu,
 			int stationCount, long timestampTsfMicros, String security,
 			String supportedRates, String standards, String maxAdvertisedPhy,
 			String channelWidth, String channelCapability, String wps, String country,
 			String channelRange, String manufacturer, String modelName,
 			String modelNumber, String deviceName, double channelUtilizationPercent) {
-		this.fcsValid = fcsValid; this.type = type; this.subtype = subtype;
+		this.fcsValid = fcsValid; this.toDs = toDs; this.fromDs = fromDs; this.type = type; this.subtype = subtype;
 		this.lengthBytes = lengthBytes; this.frameClass = frameClass; this.frameType = frameType;
 		this.ssid = ssid; this.bssid = bssid; this.source = source; this.destination = destination;
 		this.transmitter = transmitter;
-		this.channel = channel; this.beaconIntervalTu = beaconIntervalTu;
+		this.channel = channel; this.advertisedChannel = advertisedChannel; this.beaconIntervalTu = beaconIntervalTu;
 		this.stationCount = stationCount; this.timestampTsfMicros = timestampTsfMicros;
 		this.security = security; this.supportedRates = supportedRates;
 		this.standards = standards; this.maxAdvertisedPhy = maxAdvertisedPhy;
@@ -43,8 +43,8 @@ final class WifiMacFrame {
 	}
 
 	static WifiMacFrame empty() {
-		return new WifiMacFrame(false, -1, -1, 0, "Unknown", "Unknown", "--", "--",
-				"--", "--", "--", 0, 0, -1, -1L, "--", "--", "--", "--", "--", "--",
+		return new WifiMacFrame(false, false, false, -1, -1, 0, "Unknown", "Unknown", "--", "--",
+				"--", "--", "--", 0, 0, 0, -1, -1L, "--", "--", "--", "--", "--", "--",
 				"Not advertised", "--", "--", "--", "--", "--", "--", Double.NaN);
 	}
 
@@ -52,6 +52,7 @@ final class WifiMacFrame {
 		if (psdu == null || psdu.length < 2) return empty();
 		boolean fcsValid = validFcs(psdu);
 		int fc = u16(psdu, 0), type = fc >> 2 & 3, subtype = fc >> 4 & 15;
+		boolean toDs = (fc & 0x0100) != 0, fromDs = (fc & 0x0200) != 0;
 		String frameClass = type == 0 ? "Management" : type == 1 ? "Control"
 				: type == 2 ? "Data" : "Extension";
 		String frameType = frameType(type, subtype);
@@ -60,7 +61,6 @@ final class WifiMacFrame {
 		if (type == 0 && psdu.length >= 24) {
 			source = mac(psdu, 10); bssid = mac(psdu, 16);
 		} else if (type == 2 && psdu.length >= 24) {
-			boolean toDs = (fc & 0x0100) != 0, fromDs = (fc & 0x0200) != 0;
 			if (!toDs && !fromDs) { source = mac(psdu, 10); bssid = mac(psdu, 16); }
 			else if (toDs && !fromDs) { source = mac(psdu, 10); bssid = mac(psdu, 4); }
 			else if (!toDs) { source = mac(psdu, 16); bssid = mac(psdu, 10); }
@@ -156,6 +156,7 @@ final class WifiMacFrame {
 		}
 		if (heOperationWidth > 0) currentWidth = heOperationWidth + " MHz";
 		if (ehtOperationWidth > 0) currentWidth = ehtOperationWidth + " MHz";
+		int advertisedChannel = channel;
 		if (channel <= 0) channel = channelFromFrequency(centerFreqHz);
 		String standards = standards(centerFreqHz, rates, ht, vht, he, eht);
 		String maxPhy = maxAdvertisedPhy(rates, ht, htHighest, vht, vhtHighest, he, eht);
@@ -167,9 +168,9 @@ final class WifiMacFrame {
 				: wpa ? "WPA" : privacy ? "WEP/privacy" : "Open";
 		if (ranges.size() > 0) channelRange = join(ranges, ", ");
 		if (wpsSeen) wps = wpsLocked ? "Advertised (locked)" : "Advertised";
-		return new WifiMacFrame(fcsValid, type, subtype, psdu.length, frameClass, frameType,
+		return new WifiMacFrame(fcsValid, toDs, fromDs, type, subtype, psdu.length, frameClass, frameType,
 				ssid.length() == 0 ? (type == 0 && subtype == 4 ? "<any network>" : "<hidden>") : ssid,
-				bssid, source, destination, transmitter, channel, beaconInterval, stationCount, timestamp,
+				bssid, source, destination, transmitter, channel, advertisedChannel, beaconInterval, stationCount, timestamp,
 				security, join(rates, " "), standards,
 				maxPhy, currentWidth, capability, wps, country, channelRange, manufacturer,
 				modelName, modelNumber, deviceName, utilization);

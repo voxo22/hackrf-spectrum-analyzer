@@ -30,7 +30,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 
-/** Session-scoped AP and probing-client list built from CRC-valid Wi-Fi frames. */
+/** Session-scoped AP and client list built from CRC-valid Wi-Fi frames. */
 final class WifiNetworkTablePanel extends JPanel {
 	private static final Color CLIENT_ROW = new Color(0x291f38);
 	private static final Color HEADER_BG=new Color(0x202020),HEADER_FG=Color.WHITE,HEADER_BORDER=new Color(0x555555),TRACKED_BACKGROUND=new Color(0xeeeeee);
@@ -41,7 +41,7 @@ final class WifiNetworkTablePanel extends JPanel {
 			"Max advertised PHY", "Channel", "Current width", "Width capability", "Security", "WPS",
 			"Channel util.", "Connected clients", "Country", "Company (MAC)", "WPS manufacturer", "Model / device", "Latest frame",
 			"Beacons", "Probe responses", "Probe requests", "Beacons/s", "Probe req./min",
-			"Seen", "Estimated BSS start", "Last seen"
+			"Seen", "Estimated BSS start", "Last seen", "Beacon interval (TU)"
 	};
 	private final Map<String, Network> networks = new LinkedHashMap<String, Network>();
 	private final Map<String, Network> clients = new LinkedHashMap<String, Network>();
@@ -57,7 +57,7 @@ final class WifiNetworkTablePanel extends JPanel {
 		@Override public Class<?> getColumnClass(int column) {
 			switch (column) {
 			case 2: case 12: case 22: case 23: return Double.class;
-			case 7: case 13: return Integer.class;
+			case 7: case 13: case 27: return Integer.class;
 			case 19: case 20: case 21: case 24: case 26: return Long.class;
 			default: return String.class;
 			}
@@ -83,7 +83,7 @@ final class WifiNetworkTablePanel extends JPanel {
 		table.addMouseListener(new MouseAdapter(){@Override public void mousePressed(MouseEvent event){rowPopupHandled=handleRowPopup(event);}
 			@Override public void mouseReleased(MouseEvent event){if(!rowPopupHandled)handleRowPopup(event);rowPopupHandled=false;}});
 		int[] widths = {170,132,78,66,92,112,135,62,92,160,118,112,92,112,62,145,145,145,135,
-				68,105,98,78,92,55,145,82};
+				68,105,98,78,92,55,145,82,140};
 		for (int n = 0; n < widths.length; n++) table.getColumnModel().getColumn(n).setPreferredWidth(widths[n]);
 		DefaultTableCellRenderer centered = new ValueRenderer();
 		for (int n = 0; n < COLUMNS.length; n++) table.getColumnModel().getColumn(n).setCellRenderer(centered);
@@ -149,7 +149,7 @@ final class WifiNetworkTablePanel extends JPanel {
 		else if ("Data".equals(frame.frameClass)) channelDataFrames++;
 		latestChannelFrame = phy + " " + frame.frameType;
 
-		if ("Probe request".equals(frame.frameType) && usableAddress(frame.source)) {
+		if (isClientTransmission(frame)) {
 			String address = frame.source;
 			Network client = clients.get(address);
 			if (client == null) {
@@ -159,7 +159,6 @@ final class WifiNetworkTablePanel extends JPanel {
 			}
 			client.updateClient(frame, phy, rate, levelDbfs, correlation, cfoHz, decodedMillis);
 			chimeForTrackedKey(client.key);
-			return;
 		}
 
 		String address = frame.bssid;
@@ -179,6 +178,22 @@ final class WifiNetworkTablePanel extends JPanel {
 	private static boolean usableAddress(String address) {
 		return address != null && !"--".equals(address) && !"ff:ff:ff:ff:ff:ff".equals(address)
 				&& !"00:00:00:00:00:00".equals(address);
+	}
+
+	private static boolean isClientTransmission(WifiMacFrame frame) {
+		if (!usableUnicastAddress(frame.source)) return false;
+		if (frame.type == 2) return frame.toDs && !frame.fromDs
+				&& usableUnicastAddress(frame.bssid) && !frame.source.equals(frame.bssid);
+		if (frame.type != 0) return false;
+		if (frame.subtype == 4) return true;
+		return usableUnicastAddress(frame.bssid) && !frame.source.equals(frame.bssid)
+				&& frame.bssid.equals(frame.destination);
+	}
+
+	private static boolean usableUnicastAddress(String address) {
+		if (!usableAddress(address)) return false;
+		try { return (Integer.parseInt(address.substring(0, 2), 16) & 1) == 0; }
+		catch (RuntimeException invalid) { return false; }
 	}
 
 	synchronized int networkCount() { return networks.size(); }
@@ -216,13 +231,14 @@ final class WifiNetworkTablePanel extends JPanel {
 		for (Network n : snapshot) {
 			rowKeys.add(n.key);
 			model.addRow(new Object[]{n.displaySsid(), n.bssid, n.levelDbfs, n.role, n.phyText(), n.standards,
-				n.maxAdvertisedPhy, Integer.valueOf(n.channel), n.channelWidth, n.channelCapability,
+				n.maxAdvertisedPhy, n.channel > 0 ? Integer.valueOf(n.channel) : null, n.channelWidth, n.channelCapability,
 				n.security, n.wps, n.channelUtilizationPercent,
 				n.stationCount < 0 ? null : Integer.valueOf(n.stationCount),
 				n.country, n.macVendor, n.manufacturer,
 				n.modelDevice(), n.frameType, Long.valueOf(n.beacons), Long.valueOf(n.probeResponses),
 				Long.valueOf(n.probeRequests), n.beaconsPerSecond(now), n.probesPerMinute(now),
-				Long.valueOf(n.seen), n.estimatedStart(), Long.valueOf(n.lastSeenMillis)});
+				Long.valueOf(n.seen), n.estimatedStart(), Long.valueOf(n.lastSeenMillis),
+				n.beaconIntervalTu > 0 ? Integer.valueOf(n.beaconIntervalTu) : null});
 		}
 		if (selected != null) for (int row = 0; row < model.getRowCount(); row++)
 			if (selected.equals(rowKeys.get(row))) {
@@ -232,7 +248,7 @@ final class WifiNetworkTablePanel extends JPanel {
 			int view = table.convertRowIndexToView(0); if (view >= 0) table.setRowSelectionInterval(view, view);
 		}
 		status.setText(networkCount() + " APs + " + clientCount()
-				+ " clients captured - purple rows are probing clients");
+				+ " clients captured - purple rows are clients");
 	}
 
 	private String selectedKey() {
@@ -309,13 +325,19 @@ final class WifiNetworkTablePanel extends JPanel {
 		void updateClient(WifiMacFrame f, String phy, String frameRate, double level, double corr,
 				double error, long time) {
 			updateCommon(f, phy, frameRate, level, corr, error, time);
-			if (!"--".equals(f.ssid)) requestedSsids.add(f.ssid);
-			updateCapabilities(f); probeRequests++; recentProbeRequests.addLast(time); prune(time);
+			if ("Probe request".equals(f.frameType)) {
+				if (!"--".equals(f.ssid)) requestedSsids.add(f.ssid);
+				probeRequests++; recentProbeRequests.addLast(time);
+			}
+			if (f.type == 0 && (f.subtype == 4 || f.subtype == 0 || f.subtype == 2)) updateCapabilities(f);
+			prune(time);
 		}
 
 		private void updateCommon(WifiMacFrame f, String phy, String frameRate, double level,
 				double corr, double error, long time) {
-			rate=frameRate;frameType=f.frameType;phySeen.add(phy);if(f.channel>0)channel=f.channel;
+			rate=frameRate;frameType=f.frameType;phySeen.add(phy);
+			if ("AP".equals(role)) channel=f.advertisedChannel;
+			else if(f.channel>0)channel=f.channel;
 			lengthBytes=f.lengthBytes;levelDbfs=level;correlation=corr;cfoHz=error;seen++;observedBytes+=f.lengthBytes;lastSeenMillis=time;
 			if("Management".equals(f.frameClass))managementFrames++;else if("Control".equals(f.frameClass))controlFrames++;else if("Data".equals(f.frameClass))dataFrames++;
 		}

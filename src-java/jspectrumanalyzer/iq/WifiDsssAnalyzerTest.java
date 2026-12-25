@@ -27,7 +27,9 @@ public final class WifiDsssAnalyzerTest {
 		testWifiGenerationNames();
 		testCountryElement();
 		testConnectedClientsColumn();
+		testAdvertisedChannelAndBeaconInterval();
 		testProbeRequestClients();
+		testOtherClientFrames();
 		testBssidGrouping(result);
 		System.out.println("Wi-Fi DSSS analyzer tests passed");
 	}
@@ -105,6 +107,64 @@ public final class WifiDsssAnalyzerTest {
 		vht[6] = (byte)0xfa; vht[7] = (byte)0xff;
 		WifiMacFrame vhtFrame = WifiMacFrame.parse(createCapabilityBeacon(vht), 5_180_000_000L);
 		assertTrue("866.7 Mb/s".equals(vhtFrame.maxAdvertisedPhy), vhtFrame.maxAdvertisedPhy);
+	}
+
+	private static void testOtherClientFrames() {
+		WifiNetworkTablePanel panel = new WifiNetworkTablePanel(null);
+		panel.observe(resultFor(clientDataFrame(true)));
+		panel.refresh();
+		assertTrue(panel.clientCount() == 1, "uplink data must create a client");
+		WifiNetworkTablePanel.Network client = panel.selectedNetwork().network;
+		assertTrue("00:00:0c:12:34:56".equals(client.bssid), "wrong client address");
+		assertTrue(client.seen == 1 && client.probeRequests == 0, "data counted as probe request");
+		assertTrue(client.requestedSsids.isEmpty(), "data invented requested SSID");
+		panel.observe(resultFor(clientDataFrame(false)));
+		panel.refresh();
+		assertTrue(panel.clientCount() == 1 && panel.selectedNetwork().network.seen == 1,
+				"downlink must not be attributed to client transmitter");
+		panel.observe(resultFor(createProbeRequest("Home")));
+		panel.refresh();
+		client = panel.selectedNetwork().network;
+		assertTrue(panel.clientCount() == 1 && client.seen == 2 && client.probeRequests == 1,
+				"probe and data must update the same client");
+		assertTrue(client.requestedSsids.contains("Home"), "probe SSID missing");
+		WifiNetworkTablePanel associationPanel = new WifiNetworkTablePanel(null);
+		byte[] association = clientDataFrame(true); association[0] = 0; association[1] = 0;
+		long fcs = crc32(association, 0, 24);
+		for (int n = 0; n < 4; n++) association[24 + n] = (byte)(fcs >>> (8 * n));
+		associationPanel.observe(resultFor(association));
+		associationPanel.refresh();
+		assertTrue(associationPanel.clientCount() == 1, "association request must create a client");
+		assertTrue(associationPanel.selectedNetwork().network.probeRequests == 0, "association counted as probe");
+	}
+
+	private static byte[] clientDataFrame(boolean uplink) {
+		byte[] frame = new byte[28]; frame[0] = 0x08; frame[1] = (byte)(uplink ? 1 : 2);
+		byte[] ap = {0x02,0x11,0x22,0x33,0x44,0x55};
+		byte[] client = {0x00,0x00,0x0c,0x12,0x34,0x56};
+		System.arraycopy(uplink ? ap : client, 0, frame, 4, 6);
+		System.arraycopy(uplink ? client : ap, 0, frame, 10, 6);
+		System.arraycopy(uplink ? ap : client, 0, frame, 16, 6);
+		long fcs = crc32(frame, 0, 24);
+		for (int n = 0; n < 4; n++) frame[24 + n] = (byte)(fcs >>> (8 * n));
+		return frame;
+	}
+
+	private static void testAdvertisedChannelAndBeaconInterval() {
+		WifiNetworkTablePanel panel = new WifiNetworkTablePanel(null);
+		byte[] withChannel = createCapabilityBeacon(new byte[]{3,1,8});
+		byte[] withoutChannel = createCapabilityBeacon(new byte[0]);
+		panel.observe(resultFor(withChannel));
+		panel.refresh();
+		assertTrue(Integer.valueOf(8).equals(panel.valueForTest("Channel", 0)), "advertised channel missing");
+		assertTrue(Integer.valueOf(100).equals(panel.valueForTest("Beacon interval (TU)", 0)), "beacon interval missing");
+		panel.observe(resultFor(withoutChannel));
+		panel.refresh();
+		assertTrue(panel.valueForTest("Channel", 0) == null, "receiver channel substituted for absent advertised channel");
+		assertTrue(Integer.valueOf(100).equals(panel.valueForTest("Beacon interval (TU)", 0)), "beacon interval lost");
+		panel.observe(resultFor(withChannel));
+		panel.refresh();
+		assertTrue(Integer.valueOf(8).equals(panel.valueForTest("Channel", 0)), "advertised channel not restored");
 	}
 
 	private static void testWifiGenerationNames() {

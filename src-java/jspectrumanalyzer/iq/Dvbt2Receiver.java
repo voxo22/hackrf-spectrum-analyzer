@@ -4,6 +4,7 @@
 package jspectrumanalyzer.iq;
 
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -23,27 +24,65 @@ final class Dvbt2Receiver implements AutoCloseable {
 	private static final double[][] RESAMPLE_KERNELS=resampleKernels();
 	private final int parallelism=Math.max(1,Math.min(2,Math.min(Math.max(1,Runtime.getRuntime().availableProcessors()-1),Integer.getInteger("dvbt2.workers",2))));
 	private final ExecutorService pool=parallelism>1?Executors.newFixedThreadPool(parallelism,task->{Thread t=new Thread(task,"DVB-T2 symbol worker");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;}):null;
-	private final int sampleRate;private byte[] capture,spare;private int used;private boolean busy;private volatile boolean closed;
-	private Thread worker;
+	private static final int HISTORY_CHUNKS=10;
+	private static final long P1_HOLD_NANOS=1_500_000_000L;
+	private static final class Chunk { final byte[] data; int refs; Chunk(int size){data=new byte[size];} }
+	private final int sampleRate,chunkBytes;
+	private final ArrayDeque<Chunk> history=new ArrayDeque<Chunk>(),free=new ArrayDeque<Chunk>();
+	private Chunk capture;private int used;private long sequence,processedSequence;private boolean busy;private volatile boolean closed;
+	private final Thread worker;
 	private volatile View view=new View("Waiting for DVB-T2 IQ", "--","--","--","--",new float[0],new float[0],new float[0]);
 	private volatile double syncQuality;
+	private long p1MissingSince;
 	private Dvbt2P1Decoder.Decoded lockedP1;private volatile Dvbt2P2Decoder.Result lockedP2;
-	Dvbt2Receiver(int sampleRate){this.sampleRate=sampleRate;capture=new byte[((int)Math.ceil(sampleRate*.50))*2];spare=new byte[capture.length];}
+	private Dvbt2P2Decoder.Result planParameters;private int planSkip;
+	private Dvbt2PlpConstellation.Plan plpPlan;
+	private Dvbt2P2Decoder.Result pilotParameters;private Dvbt2PilotMap pilotMap;
+	Dvbt2Receiver(int sampleRate){
+		this.sampleRate=sampleRate;chunkBytes=((int)Math.ceil(sampleRate*.05))*2;
+		// History, one in-progress chunk, and enough spare chunks for a worker
+		// snapshot that is being copied while new IQ continues to arrive.
+		for(int i=0;i<2*HISTORY_CHUNKS+1;i++)free.addLast(new Chunk(chunkBytes));
+		capture=free.removeFirst();
+		worker=new Thread(this::run,"DVB-T2 receiver");worker.setDaemon(true);worker.setPriority(Thread.MIN_PRIORITY);worker.start();
+	}
 	synchronized void offer(byte[] iq,int length){
-		if(closed||busy)return;int n=Math.min(length,iq.length)&~1,offset=0;
-		while(offset<n){int copy=Math.min(n-offset,capture.length-used);System.arraycopy(iq,offset,capture,used,copy);offset+=copy;used+=copy;
-			if(used==capture.length){final byte[] frame=capture;capture=spare;spare=null;used=0;busy=true;worker=new Thread(()->run(frame),"DVB-T2 receiver");worker.setDaemon(true);worker.setPriority(Thread.MIN_PRIORITY);worker.start();break;}}
+		if(closed)return;int n=Math.min(length,iq.length)&~1,offset=0;
+		while(offset<n){int copy=Math.min(n-offset,chunkBytes-used);System.arraycopy(iq,offset,capture.data,used,copy);offset+=copy;used+=copy;
+			if(used==chunkBytes){capture.refs=1;history.addLast(capture);sequence++;used=0;
+				if(history.size()>HISTORY_CHUNKS)release(history.removeFirst());
+				capture=free.removeFirst();notifyAll();}}
 	}
 	View view(){return view;} double syncQuality(){return syncQuality;}
 	Dvbt2P2Decoder.Result parameters(){return lockedP2;}
-	private void run(byte[] iq){try{analyze(iq);}catch(RuntimeException e){if(Boolean.getBoolean("dvbt2.debug"))e.printStackTrace();View old=view;view=new View("DVB-T2 searching: "+e.getMessage(),old.fft,old.guard,old.modulation,old.rate,old.p1,old.p2,old.data);}
-		finally{synchronized(this){spare=iq;busy=false;}}}
+	private void release(Chunk chunk){if(--chunk.refs==0)free.addLast(chunk);}
+	private void run(){
+		byte[] frame=new byte[chunkBytes*HISTORY_CHUNKS];
+		while(true){
+			Chunk[] parts;long currentSequence;
+			synchronized(this){
+				while(!closed&&(history.size()<HISTORY_CHUNKS||sequence==processedSequence)){
+					try{wait();}catch(InterruptedException e){if(closed)return;Thread.currentThread().interrupt();return;}
+				}
+				if(closed)return;parts=history.toArray(new Chunk[HISTORY_CHUNKS]);for(Chunk part:parts)part.refs++;
+				currentSequence=sequence;busy=true;
+			}
+			try{
+				// Copy off the IQ callback, then release the snapshot immediately.
+				try{for(int i=0;i<parts.length;i++)System.arraycopy(parts[i].data,0,frame,i*chunkBytes,chunkBytes);}
+				finally{synchronized(this){for(Chunk part:parts)release(part);}}
+				if(!closed)analyze(frame);
+			}catch(RuntimeException e){if(!closed){if(Boolean.getBoolean("dvbt2.debug"))e.printStackTrace();View old=view;view=new View("DVB-T2 searching: "+e.getMessage(),old.fft,old.guard,old.modulation,old.rate,old.p1,old.p2,old.data);}}
+			finally{synchronized(this){processedSequence=currentSequence;busy=false;notifyAll();}}
+		}
+	}
 	private void analyze(byte[] iq) {
 		int searchLength=Math.min(iq.length,(int)(sampleRate*.235)*2);
 		boolean scan=lockedP1==null || lockedP2==null;
 		Dvbt2P1Decoder p1Decoder=new Dvbt2P1Decoder();
 		Dvbt2P1Decoder.Decoded p1=scan?p1Decoder.detect(iq,searchLength,sampleRate).decoded:findLockedP1(p1Decoder,iq,searchLength,lockedP1);
-		if(p1==null){syncQuality=0;view=new View("Searching P1","--","--","--","--",new float[0],new float[0],new float[0]);return;}
+		if(p1==null){p1Missing(System.nanoTime());return;}
+		p1MissingSince=0;
 		float[] p1Plot=Dvbt2P1Decoder.differentialPoints(p1.points);
 		if(!p1.fftMode.startsWith("32K") || p1.preamble!=0){view=new View("Currently supports 32K SISO",p1.fftMode,"--","--","--",p1Plot,new float[0],new float[0]);return;}
 		View previous=view;view=new View("Reading L1 signalling",p1.fftMode,previous.guard,previous.modulation,previous.rate,p1Plot,previous.p2,previous.data);
@@ -66,11 +105,13 @@ final class Dvbt2Receiver implements AutoCloseable {
 			double q=Math.hypot(cr,ci)/Math.max(1e-12,Math.sqrt(e1*e2));if(q>score){score=q;best=prefix;cfo=-Math.atan2(ci,cr)/(2*Math.PI);}}
 		syncQuality=100*Math.max(0,Math.min(1,score));
 		if(best+guard+(p2.numDataSymbols+1)*(fft+guard)>available)throw new IllegalArgumentException("incomplete frame");
-		Dvbt2PilotMap pilots=new Dvbt2PilotMap(5,p2.extended,p2.pilotPattern,p2.guard,p2.papr==2||p2.papr==3);
+		if(pilotMap==null||pilotParameters!=p2){pilotMap=new Dvbt2PilotMap(5,p2.extended,p2.pilotPattern,p2.guard,p2.papr==2||p2.papr==3);pilotParameters=p2;}
+		Dvbt2PilotMap pilots=pilotMap;
 		int carriers=p2.extended?27841:27265,left=(fft-carriers)/2+1,shift=p1.carrierShift-86;
 		int blockSize=(p2.plpFec==0?16200:64800)/(2*(p2.plpMod+1)),wanted=Math.multiplyExact(p2.dynamicNumBlocks,blockSize);
 		int skip=1840+p2.l1PostSize+p2.dynamicStart;if(skip<0||wanted<=0)throw new IllegalArgumentException("invalid PLP cells");
-		Dvbt2PlpConstellation plpPlot=new Dvbt2PlpConstellation(p2.plpFec==0,p2.plpMod,p2.plpRotation!=0,p2.dynamicNumBlocks,p2.timeIlLength,skip);
+		if(plpPlan==null||planParameters!=p2||planSkip!=skip){plpPlan=new Dvbt2PlpConstellation.Plan(p2.plpFec==0,p2.plpMod,p2.plpRotation!=0,p2.dynamicNumBlocks,p2.timeIlLength,skip);planParameters=p2;planSkip=skip;}
+		Dvbt2PlpConstellation plpPlot=new Dvbt2PlpConstellation(plpPlan);
 		int out=0;float[] p2Plot=new float[0];
 		final int bestPrefix=best;final double correction=cfo;
 		for(int first=0;first<=p2.numDataSymbols&&!plpPlot.complete();first+=parallelism){
@@ -91,6 +132,18 @@ final class Dvbt2Receiver implements AutoCloseable {
 		String[] rates={"1/2","3/5","2/3","3/4","4/5","5/6","1/3","2/5"},mods={"QPSK","16-QAM","64-QAM","256-QAM"},guards={"1/32","1/16","1/8","1/4","1/128","19/128","19/256"};
 		String rate=p2.plpCodeRate>=0&&p2.plpCodeRate<rates.length?rates[p2.plpCodeRate]:"--",mod=p2.plpMod>=0&&p2.plpMod<mods.length?mods[p2.plpMod]:"--";
 		view=new View("Constellation tracking",p1.fftMode,guards[p2.guard],mod,rate,p1Plot,p2Plot,dataPlot);
+	}
+	private void p1Missing(long now){
+		syncQuality=0;
+		View previous=view;
+		if(p1MissingSince==0)p1MissingSince=now;
+		if(previous.data.length>0&&now-p1MissingSince<P1_HOLD_NANOS){
+			// These are the last known points, not a measurement of the current signal.
+			view=new View("P1 missing; retrying (last constellation)",previous.fft,previous.guard,previous.modulation,previous.rate,previous.p1,previous.p2,previous.data);
+		}else{
+			lockedP1=null;lockedP2=null;
+			view=new View("Searching P1","--","--","--","--",new float[0],new float[0],new float[0]);
+		}
 	}
 	private Dvbt2SymbolEqualizer.Cells decodeSymbol(byte[] iq,int start,int fft,double cfo,int carriers,int left,int shift,Dvbt2PilotMap pilots,int symbol,int totalSymbols){
 		if(closed||Thread.currentThread().isInterrupted())throw new CancellationException();
