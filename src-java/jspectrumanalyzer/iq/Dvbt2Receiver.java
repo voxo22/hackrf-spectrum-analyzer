@@ -25,7 +25,7 @@ final class Dvbt2Receiver implements AutoCloseable {
 	private final int parallelism=Math.max(1,Math.min(2,Math.min(Math.max(1,Runtime.getRuntime().availableProcessors()-1),Integer.getInteger("dvbt2.workers",2))));
 	private final ExecutorService pool=parallelism>1?Executors.newFixedThreadPool(parallelism,task->{Thread t=new Thread(task,"DVB-T2 symbol worker");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;}):null;
 	private static final int HISTORY_CHUNKS=10;
-	private static final long P1_HOLD_NANOS=1_500_000_000L;
+	private static final long P1_HOLD_NANOS=2_000_000_000L;
 	private static final class Chunk { final byte[] data; int refs; Chunk(int size){data=new byte[size];} }
 	private final int sampleRate,chunkBytes;
 	private final ArrayDeque<Chunk> history=new ArrayDeque<Chunk>(),free=new ArrayDeque<Chunk>();
@@ -85,12 +85,12 @@ final class Dvbt2Receiver implements AutoCloseable {
 		p1MissingSince=0;
 		float[] p1Plot=Dvbt2P1Decoder.differentialPoints(p1.points);
 		if(!p1.fftMode.startsWith("32K") || p1.preamble!=0){view=new View("Currently supports 32K SISO",p1.fftMode,"--","--","--",p1Plot,new float[0],new float[0]);return;}
-		View previous=view;view=new View("Reading L1 signalling",p1.fftMode,previous.guard,previous.modulation,previous.rate,p1Plot,previous.p2,previous.data);
+		View previous=view;if(scan)view=new View("Reading L1 signalling",p1.fftMode,previous.guard,previous.modulation,previous.rate,p1Plot,previous.p2,previous.data);
 		int signallingLength=Math.min(searchLength,(int)Math.ceil((p1.baseSampleStart+60000)*(double)sampleRate/BASE)*2);
 		Dvbt2P2Decoder.Result p2=!scan&&lockedP2!=null?lockedP2:new Dvbt2P2Decoder().decode(iq,signallingLength,sampleRate,p1);
 		if(p2==null||!p2.l1PostValid){syncQuality=0;view=new View("Waiting for L1-post",p1.fftMode,previous.guard,previous.modulation,previous.rate,p1Plot,previous.p2,previous.data);return;}
 		lockedP2=p2;
-		if(p2.plpType!=1 || p2.timeIlType!=0 || p2.numPlp!=1){view=new View("PLP layout not yet supported",p1.fftMode,"--","--","--",p1Plot,new float[0],new float[0]);return;}
+		if(p2.plpType!=1 || p2.timeIlType!=0){view=new View("PLP layout not yet supported",p1.fftMode,"--","--","--",p1Plot,new float[0],new float[0]);return;}
 		if(p2.plpFec<0||p2.plpFec>1||p2.plpMod<0||p2.plpMod>3||p2.plpCodeRate<0||p2.plpCodeRate>(p2.plpFec==0?7:5)||p2.dynamicNumBlocks<=0||p2.guard<0||p2.guard>6)
 			throw new IllegalArgumentException("unsupported FEC signalling");
 		lockedP1=p1;lockedP2=p2;
@@ -107,7 +107,7 @@ final class Dvbt2Receiver implements AutoCloseable {
 		if(best+guard+(p2.numDataSymbols+1)*(fft+guard)>available)throw new IllegalArgumentException("incomplete frame");
 		if(pilotMap==null||pilotParameters!=p2){pilotMap=new Dvbt2PilotMap(5,p2.extended,p2.pilotPattern,p2.guard,p2.papr==2||p2.papr==3);pilotParameters=p2;}
 		Dvbt2PilotMap pilots=pilotMap;
-		int carriers=p2.extended?27841:27265,left=(fft-carriers)/2+1,shift=p1.carrierShift-86;
+		int carriers=p2.extended?27841:27265,left=(fft-carriers)/2+1,shift=p2.carrierShift;
 		int blockSize=(p2.plpFec==0?16200:64800)/(2*(p2.plpMod+1)),wanted=Math.multiplyExact(p2.dynamicNumBlocks,blockSize);
 		int skip=1840+p2.l1PostSize+p2.dynamicStart;if(skip<0||wanted<=0)throw new IllegalArgumentException("invalid PLP cells");
 		if(plpPlan==null||planParameters!=p2||planSkip!=skip){plpPlan=new Dvbt2PlpConstellation.Plan(p2.plpFec==0,p2.plpMod,p2.plpRotation!=0,p2.dynamicNumBlocks,p2.timeIlLength,skip);planParameters=p2;planSkip=skip;}
@@ -137,7 +137,7 @@ final class Dvbt2Receiver implements AutoCloseable {
 		syncQuality=0;
 		View previous=view;
 		if(p1MissingSince==0)p1MissingSince=now;
-		if(previous.data.length>0&&now-p1MissingSince<P1_HOLD_NANOS){
+		if((lockedP2!=null||previous.data.length>0)&&now-p1MissingSince<P1_HOLD_NANOS){
 			// These are the last known points, not a measurement of the current signal.
 			view=new View("P1 missing; retrying (last constellation)",previous.fft,previous.guard,previous.modulation,previous.rate,previous.p1,previous.p2,previous.data);
 		}else{
