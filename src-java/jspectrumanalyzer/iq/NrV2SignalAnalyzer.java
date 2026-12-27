@@ -9,14 +9,12 @@ import java.util.Map;
 /**
  * Multi-cell NR acquisition pipeline.
  *
- * <p>The capture/search separation follows the design used by OnAir's NR
+ * <p>The capture/search separation follows the design used by NR
  * receiver.  A 20 ms first look and an 80 ms weak-signal search are
  * used here; the full context covers multiple SSB periods. The physical decoders remain this project's
  * Java decoders so v2 keeps CRC-verified SIB1, PLMN and carrier bandwidth,
- * which OnAir's current NR mode does not decode.</p>
+ * which current NR mode does not decode.</p>
  *
- * <p>Based on OnAir by Kristijonas Adomaitis and OnAir contributors -
- * https://on-air.dev</p>
  */
 final class NrV2SignalAnalyzer {
 	private static final int MAX_CELLS = 12;
@@ -236,7 +234,7 @@ final class NrV2SignalAnalyzer {
 		return offsets;
 	}
 
-	/** SSB spacings from the FR1 band/raster table used by OnAir.  Zero means
+	/** SSB spacings from the FR1 band/raster table.  Zero means
 	 * that overlapping bands permit both spacings and both must be searched. */
 	private static int preferredSsbScs(long centerFreqHz) {
 		if (centerFreqHz <= 0) return 0;

@@ -11,13 +11,11 @@ import java.util.stream.Collectors;
 /**
  * NR v2 PSS acquisition on the 3GPP synchronization raster.
  *
- * <p>The acquisition layout follows OnAir: each possible SS reference is
+ * <p>The acquisition layout: each possible SS reference is
  * channelised to 128 samples/symbol, PSS is found by FFT convolution, and
  * detections are folded over the 20 ms SSB period.  The Java receiver first
  * uses a 20 ms first look and can accumulate an 80 ms context for weak cells.</p>
  *
- * <p>Based on OnAir by Kristijonas Adomaitis and OnAir contributors -
- * https://on-air.dev</p>
  */
 final class NrV2Acquisition {
 	private static final int PSS_SAMPLES = 128;
@@ -98,7 +96,7 @@ final class NrV2Acquisition {
 			int orientation) {
 		/* GSCN candidates do not share mutable DSP state.  The old Java port
 		 * processed them serially and repeatedly left most CPU cores idle, while
-		 * OnAir evaluates independent candidates concurrently.  Give each task a
+		 * evaluates independent candidates concurrently.  Give each task a
 		 * bounded workspace; encounter order keeps the result deterministic. */
 		if (raster.size() <= 1) {
 			List<Seed> result = new ArrayList<Seed>();

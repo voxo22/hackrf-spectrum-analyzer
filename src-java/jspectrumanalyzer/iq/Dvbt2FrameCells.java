@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors
-// Adapted from OnAir core/src/t2/t2l1.cpp and t2rx_data.cpp.
-// Based on OnAir by Kristijonas Adomaitis - https://on-air.dev
-// OnAir contributors: https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md
+
 package jspectrumanalyzer.iq;
 
 /** P2 cell assembly and extraction of a PLP from the combined frame cell stream. */

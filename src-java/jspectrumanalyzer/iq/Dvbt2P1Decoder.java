@@ -134,7 +134,7 @@ final class Dvbt2P1Decoder {
 	}
 	/* Raw FFT values on the 384 active P1 carriers. */
 	private float[] p1Points(double[] re,double[] im,int shift){float[] points=new float[ACTIVE.length*2];int out=0;for(int carrier:ACTIVE){int bin=(shift+carrier+A/2)&(A-1);points[out++]=(float)re[bin];points[out++]=(float)im[bin];}return points;}
-	/** OnAir P1 telemetry: descramble carriers, then form adjacent products. */
+
 	static float[] differentialPoints(float[] in){
 		if(in.length!=ACTIVE.length*2)return new float[0];float[] out=new float[(ACTIVE.length-1)*2];double energy=0;int sr=0x4e46,previousSign=0;
 		for(int n=0;n<ACTIVE.length;n++){int bit=(sr^(sr>>1))&1,sign=bit==0?1:-1;sr>>=1;if(bit!=0)sr|=0x4000;

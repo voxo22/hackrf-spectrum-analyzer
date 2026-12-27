@@ -130,7 +130,7 @@ final class LteSignalAnalyzer {
 					a.pci>=0?a.sssCorrelation:a.correlation);
 		});
 		List<Candidate> unique=new ArrayList<Candidate>();for(Candidate candidate:candidates){boolean duplicate=false;for(Candidate kept:unique)if(candidate.pci>=0&&candidate.pci==kept.pci){duplicate=true;break;}if(!duplicate)unique.add(candidate);if(unique.size()>=profile.maxCandidates)break;}candidates=unique;
-		/* Retain PSS+SSS cells before PBCH succeeds.  OnAir calls these leftovers
+		/* Retain PSS+SSS cells before PBCH succeeds. Program calls these leftovers
 		 * Pending and retries them with a targeted decoder instead of throwing the
 		 * synchronization result away on every capture. */
 		for(Candidate candidate:candidates)if(profile.combinedSss&&candidate.pci>=0){
@@ -579,7 +579,7 @@ final class LteSignalAnalyzer {
 	private static int qOffsetDb(int index){int[] values={-24,-22,-20,-18,-16,-14,-12,-10,-8,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,8,10,12,14,16,18,20,22,24};return index>=0&&index<values.length?values[index]:0;}
 	private static void skipExtensionGroups(BitReader r){if(r.bit())throw new IllegalArgumentException("large extension bitmap");int groups=r.read(6)+1;boolean[] present=new boolean[groups];for(int q=0;q<groups;q++)present[q]=r.bit();for(boolean value:present)if(value){int bytes;if(!r.bit())bytes=r.read(7);else{if(r.bit())throw new IllegalArgumentException("large open type");bytes=r.read(14);}r.skip(bytes*8);}}
 	static String siDiagnostics(){return diagnosticSi;}
-	private static Sib1Data decodeSib1(Sib1TransportData transport){
+	static Sib1Data decodeSib1(Sib1TransportData transport){
 		if(!transport.valid)return Sib1Data.EMPTY;
 		try{BitReader r=new BitReader(transport.bits,transport.transportBlockBits);if(r.read(1)!=0||r.read(1)!=1)return Sib1Data.EMPTY;
 			boolean pMax=r.bit(),tdd=r.bit(),extension=r.bit(),csgId=r.bit();int count=r.read(3)+1;List<String> plmns=new ArrayList<String>();String inheritedMcc=null;
@@ -620,7 +620,7 @@ final class LteSignalAnalyzer {
 	}
 	private static double[][] smoothPilotChannel(double[][] channel){
 		int n=channel[0].length;if(n<2)return channel;double[][] out=new double[3][n];System.arraycopy(channel[0],0,out[0],0,n);
-		/* OnAir's wide channel estimate averages five neighbouring CRS pilots,
+		/* Wide channel estimate averages five neighbouring CRS pilots,
 		 * after removing the delay-induced phase slope.  Averaging the complex
 		 * pilots directly smears a wide allocation when that slope is appreciable. */
 		double sr=0,si=0;for(int q=0;q+1<n;q++){sr+=channel[1][q+1]*channel[1][q]+channel[2][q+1]*channel[2][q];si+=channel[2][q+1]*channel[1][q]-channel[1][q+1]*channel[2][q];}
@@ -656,7 +656,7 @@ final class LteSignalAnalyzer {
 		if(tbs<0)return new Sib1TransportData(false,tbs,new int[0],0);
 		int k=tbs+24;TurboParameters parameters=turboParameters(k);if(parameters==null)return new Sib1TransportData(false,tbs,new int[0],0);
 		/* Format 1C carries no RV field.  SI other than SIB1 therefore needs
-		 * the same blind RV order used by OnAir for an individual transport. */
+		 * the same blind RV order for an individual transport. */
 		if(dci.format1C){Sib1TransportData best=Sib1TransportData.EMPTY;for(int rv:new int[]{0,2,3,1}){
 			Sib1TransportData decoded=decodeTurboCandidates(turboDeratematch(pdsch.llr,k,rv),tbs,parameters,1);
 			if(decoded.valid)return decoded;best=decoded;}return best;}
@@ -1247,6 +1247,7 @@ final class LteSignalAnalyzer {
 
 	static final class Candidate {
 		final int nid2,sample,iqOrientation,pci,subframe,frameStartSample,pbchSample; final double correlation,sssCorrelation,halfFrameSamples,samplingPpm,cfoHz; final boolean extendedCp,tdd; final MibData mib;
+		double carrierOffsetHz;
 		double rxPowerDbfs=Double.NaN;
 		CfiData cfi=CfiData.EMPTY;
 		LoadData load=LoadData.EMPTY;
@@ -1261,8 +1262,8 @@ final class LteSignalAnalyzer {
 		final List<Integer> pagingCrcOccasions=new ArrayList<Integer>();
 		final List<PagingEvent> pagingRecords=new ArrayList<PagingEvent>();
 		Candidate(int nid2,double correlation,int sample,int iqOrientation,int pci,double sssCorrelation,int subframe,boolean extendedCp,boolean tdd,int frameStartSample,int pbchSample,MibData mib,double halfFrameSamples,double samplingPpm,double cfoHz){this.nid2=nid2;this.correlation=correlation;this.sample=sample;this.iqOrientation=iqOrientation;this.pci=pci;this.sssCorrelation=sssCorrelation;this.subframe=subframe;this.extendedCp=extendedCp;this.tdd=tdd;this.frameStartSample=frameStartSample;this.pbchSample=pbchSample;this.mib=mib;this.halfFrameSamples=halfFrameSamples;this.samplingPpm=samplingPpm;this.cfoHz=cfoHz;}
-		Candidate withTiming(int frameStart,int pbch){Candidate result=new Candidate(nid2,correlation,sample,iqOrientation,pci,sssCorrelation,subframe,extendedCp,tdd,frameStart,pbch,mib,halfFrameSamples,samplingPpm,cfoHz);result.rxPowerDbfs=rxPowerDbfs;result.load=load;result.cfi=cfi;result.control=control;result.pdcch=pdcch;result.sib1Cfi=sib1Cfi;result.sib1Pdcch=sib1Pdcch;result.sib1FrameOffset=sib1FrameOffset;result.sib1Pdsch=sib1Pdsch;result.sib1Transport=sib1Transport;result.sib1=sib1;result.siCfi=siCfi;result.siPdcch=siPdcch;result.siPdsch=siPdsch;result.siTransport=siTransport;result.si=si;result.siFrameOffset=siFrameOffset;result.siSubframe=siSubframe;result.siScheduleIndex=siScheduleIndex;result.pagingScanCursor=pagingScanCursor;result.siScanCursor=siScanCursor;copyPaging(result);return result;}
-		Candidate withMib(MibData value){Candidate result=new Candidate(nid2,correlation,sample,iqOrientation,pci,sssCorrelation,subframe,extendedCp,tdd,frameStartSample,pbchSample,value,halfFrameSamples,samplingPpm,cfoHz);result.rxPowerDbfs=rxPowerDbfs;result.load=load;result.cfi=cfi;result.control=control;result.pdcch=pdcch;result.sib1Cfi=sib1Cfi;result.sib1Pdcch=sib1Pdcch;result.sib1FrameOffset=sib1FrameOffset;result.sib1Pdsch=sib1Pdsch;result.sib1Transport=sib1Transport;result.sib1=sib1;result.siCfi=siCfi;result.siPdcch=siPdcch;result.siPdsch=siPdsch;result.siTransport=siTransport;result.si=si;result.siFrameOffset=siFrameOffset;result.siSubframe=siSubframe;result.siScheduleIndex=siScheduleIndex;result.pagingScanCursor=pagingScanCursor;result.siScanCursor=siScanCursor;copyPaging(result);return result;}
+		Candidate withTiming(int frameStart,int pbch){Candidate result=new Candidate(nid2,correlation,sample,iqOrientation,pci,sssCorrelation,subframe,extendedCp,tdd,frameStart,pbch,mib,halfFrameSamples,samplingPpm,cfoHz);result.carrierOffsetHz=carrierOffsetHz;result.rxPowerDbfs=rxPowerDbfs;result.load=load;result.cfi=cfi;result.control=control;result.pdcch=pdcch;result.sib1Cfi=sib1Cfi;result.sib1Pdcch=sib1Pdcch;result.sib1FrameOffset=sib1FrameOffset;result.sib1Pdsch=sib1Pdsch;result.sib1Transport=sib1Transport;result.sib1=sib1;result.siCfi=siCfi;result.siPdcch=siPdcch;result.siPdsch=siPdsch;result.siTransport=siTransport;result.si=si;result.siFrameOffset=siFrameOffset;result.siSubframe=siSubframe;result.siScheduleIndex=siScheduleIndex;result.pagingScanCursor=pagingScanCursor;result.siScanCursor=siScanCursor;copyPaging(result);return result;}
+		Candidate withMib(MibData value){Candidate result=new Candidate(nid2,correlation,sample,iqOrientation,pci,sssCorrelation,subframe,extendedCp,tdd,frameStartSample,pbchSample,value,halfFrameSamples,samplingPpm,cfoHz);result.carrierOffsetHz=carrierOffsetHz;result.rxPowerDbfs=rxPowerDbfs;result.load=load;result.cfi=cfi;result.control=control;result.pdcch=pdcch;result.sib1Cfi=sib1Cfi;result.sib1Pdcch=sib1Pdcch;result.sib1FrameOffset=sib1FrameOffset;result.sib1Pdsch=sib1Pdsch;result.sib1Transport=sib1Transport;result.sib1=sib1;result.siCfi=siCfi;result.siPdcch=siPdcch;result.siPdsch=siPdsch;result.siTransport=siTransport;result.si=si;result.siFrameOffset=siFrameOffset;result.siSubframe=siSubframe;result.siScheduleIndex=siScheduleIndex;result.pagingScanCursor=pagingScanCursor;result.siScanCursor=siScanCursor;copyPaging(result);return result;}
 		private void copyPaging(Candidate result){result.pagingCheckedFrames=pagingCheckedFrames;result.pagingSystemInfoModification=pagingSystemInfoModification;result.pagingEtwsIndication=pagingEtwsIndication;result.pagingEvents.addAll(pagingEvents);result.pagingCrcOccasions.addAll(pagingCrcOccasions);result.pagingRecords.addAll(pagingRecords);}
 	}
 	private static final class CellLock {

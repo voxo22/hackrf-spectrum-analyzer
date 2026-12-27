@@ -66,9 +66,9 @@ final class LteCellDetailsFrame extends JFrame {
 		status.setText("PCI "+pci+" - "+(c.tdd?"TDD":"FDD")+" - last CRC-verified MIB and System Information retained during this session");
 		add(system,"Physical Cell ID",Integer.toString(c.pci),"Radio-layer identity; it is not a globally unique BTS identifier.");
 		add(system,"Frame duplex",c.tdd?"TDD":"FDD","LTE frame structure detected from the PSS/SSS timing.");
-		add(system,"PSS / SSS quality",String.format(Locale.US,"%.1f %% / %.1f %%",c.correlation*100,c.sssCorrelation*100),"Synchronization quality for this PCI.");
+		add(system,"PSS / SSS quality",Double.isFinite(c.correlation)&&Double.isFinite(c.sssCorrelation)?String.format(Locale.US,"%.1f %% / %.1f %%",c.correlation*100,c.sssCorrelation*100):WAIT,"Synchronization quality for this PCI.");
 		add(system,"Received level",Double.isFinite(c.rxPowerDbfs)?String.format(Locale.US,"%.1f dBFS",c.rxPowerDbfs):WAIT,"Relative received level for comparing cells in the same IQ capture; CRS-based after MIB, synchronization-based while pending.");
-		add(system,"Frequency offset",String.format(Locale.US,"%+.0f Hz",c.cfoHz),"Estimated tuning error relative to this cell.");
+		add(system,"Frequency offset",String.format(Locale.US,"%+.0f Hz",c.cfoHz+c.carrierOffsetHz),"Estimated cell frequency relative to the IQ center.");
 		add(system,"Channel bandwidth",c.mib.valid?bandwidth(c.mib.bandwidthRb):WAIT,"Bandwidth of the decoded LTE carrier.");
 		add(system,"Antenna ports",c.mib.valid?Integer.toString(c.mib.antennaPorts):WAIT,"CRS antenna ports advertised by the cell, not the number of detected sites.");
 		add(system,"System frame number",c.mib.valid?Integer.toString(c.mib.systemFrameNumber):WAIT,"Radio-frame timing from MIB.");
@@ -120,7 +120,7 @@ final class LteCellDetailsFrame extends JFrame {
 		populateNeighbours(c,s);
 	}
 	private void populateNeighbours(LteSignalAnalyzer.Candidate cell,LteSignalAnalyzer.SiData data){
-		long center=centerFrequencySupplier.getAsLong();boolean any=false;
+		long center=centerFrequencySupplier.getAsLong()+Math.round(cell.carrierOffsetHz);boolean any=false;
 		for(LteSignalAnalyzer.NeighbourEntry entry:data.neighbourEntries){any=true;boolean intra=entry.earfcn<0;EarfcnInfo info=intra?null:earfcnInfo(entry.earfcn);
 			String frequency=intra?(center>0?String.format(Locale.US,"%.3f MHz",center/1e6):WAIT):(info==null?WAIT:String.format(Locale.US,"%.1f MHz",info.frequencyMhz));
 			String band=intra?(cell.sib1.valid?"B"+cell.sib1.frequencyBand:WAIT):(info==null?WAIT:"B"+info.band+(info.tdd?" TDD":" FDD"));

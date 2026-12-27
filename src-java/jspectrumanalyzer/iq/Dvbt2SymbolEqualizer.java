@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors
-// Based on OnAir by Kristijonas Adomaitis - https://on-air.dev
-// OnAir contributors: https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md
+
 package jspectrumanalyzer.iq;
 
 /** SISO pilot interpolation, channel equalization and frequency deinterleaving. */

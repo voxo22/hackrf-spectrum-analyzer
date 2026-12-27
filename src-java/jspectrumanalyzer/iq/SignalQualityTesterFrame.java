@@ -147,7 +147,11 @@ final class SignalQualityTesterFrame extends JFrame {
 	private final Dvbt2SignalAnalyzer dvbt2Analyzer = new Dvbt2SignalAnalyzer();
 	private final GsmSignalAnalyzer gsmAnalyzer = new GsmSignalAnalyzer();
 	private final RdsSignalAnalyzer rdsAnalyzer = new RdsSignalAnalyzer();
-	private final LteSignalAnalyzer lteAnalyzer = new LteSignalAnalyzer();
+	private LteSignalAnalyzer lteAnalyzer = new LteSignalAnalyzer();
+	private long lteAnalyzerCenter=Long.MIN_VALUE;
+	private int lteAnalyzerRate;
+	private double lteAnalyzerOffset;
+	private Lte4gMultiCell lteMultiCell;
 	private final NrV2SignalAnalyzer nrV2Analyzer = new NrV2SignalAnalyzer();
 	private final UmtsSignalAnalyzer umtsAnalyzer = new UmtsSignalAnalyzer();
 	private final WifiSignalAnalyzer wifiAnalyzer = new WifiSignalAnalyzer();
@@ -306,6 +310,12 @@ final class SignalQualityTesterFrame extends JFrame {
 			gsmParameterLabel.setFont(gsmParameterLabel.getFont().deriveFont(12f));
 		}
 		if (lteMode) {
+			lteMultiCell = new Lte4gMultiCell(update -> javax.swing.SwingUtilities.invokeLater(() -> {
+				if(!isDisplayable() || lteMultiCell==null || !lteMultiCell.isCurrent(update)) return;
+				int pci=update.result.found.pci;
+				LteSignalAnalyzer.Candidate merged=Lte4gMultiCell.merge(lteCells.get(pci),update);
+				if(merged!=null) { lteCells.put(pci,merged); lteCellTablePanel.updateCells(lteCells.values()); }
+			}));
 			latestLteResult = LteSignalAnalyzer.Result.empty("collecting LTE IQ");
 			prepareParameterLabel(lteParameterLabel);
 			lteParameterLabel.setFont(lteParameterLabel.getFont().deriveFont(12f));
@@ -553,6 +563,7 @@ final class SignalQualityTesterFrame extends JFrame {
 			@Override
 			public void windowClosed(WindowEvent e) {
 				repaintTimer.stop();
+				if(lteMultiCell!=null) lteMultiCell.close();
 				Dvbt2Receiver t2Receiver=dvbt2Receiver;
 				if(t2Receiver!=null)t2Receiver.close();
 				if (tetraAnalyzerPanel != null) tetraAnalyzerPanel.close();
@@ -861,6 +872,7 @@ final class SignalQualityTesterFrame extends JFrame {
 	}
 
 	void signalStreamDiscontinuity() {
+		if(lteMultiCell!=null) lteMultiCell.discontinuity();
 		GnssL1Controller controller = gnssController; if (controller != null) controller.discontinuity();
 		if (tetraMode) {
 			tetraDecoder.reset();
@@ -943,6 +955,7 @@ final class SignalQualityTesterFrame extends JFrame {
 		if (wifiMode) offerWifiAnalysis(centerFreqHz, sampleRateHz, iqData, evenLength);
 		if (bluetoothMode) offerBluetoothAnalysis(centerFreqHz, sampleRateHz, iqData, evenLength);
 		if (gpsMode) offerGnssAnalysis(centerFreqHz, sampleRateHz, iqData, evenLength);
+		if (lteMultiCell!=null) lteMultiCell.offer(centerFreqHz, sampleRateHz, iqData, evenLength);
 		if (tetraMode) {
 			long captureMillis = System.currentTimeMillis();
 			LongSupplier supplier = captureTimeMillisSupplier;
@@ -1041,7 +1054,7 @@ final class SignalQualityTesterFrame extends JFrame {
 		GsmSignalAnalyzer.Result gsmResult = gsmMode ? latestGsmResult : null;
 		if (rdsMode) scheduleRdsAnalysis(dabAnalysisData, dabAnalysisLength, sampleRateHz);
 		RdsSignalAnalyzer.Result rdsResult = rdsMode ? latestRdsResult : null;
-		if (lteMode) scheduleLteAnalysis(dabAnalysisData, dabAnalysisLength, sampleRateHz);
+		if (lteMode) scheduleLteAnalysis(dabAnalysisData, dabAnalysisLength, sampleRateHz, centerFreqHz);
 		LteSignalAnalyzer.Result lteResult = lteMode ? latestLteResult : null;
 		if (nrMode) scheduleNrV2Analysis(sampleRateHz, centerFreqHz);
 		NrSignalAnalyzer.Result nrResult = nrMode ? latestNrResult : null;
@@ -1292,16 +1305,26 @@ final class SignalQualityTesterFrame extends JFrame {
 		nrCells.put(merged.pci, merged);
 	}
 
-	private synchronized void scheduleLteAnalysis(byte[] iqData, int length, int sampleRateHz) {
+	private synchronized void scheduleLteAnalysis(byte[] iqData, int length, int sampleRateHz, long centerFreqHz) {
 		int minimumBytes=Math.max(2,sampleRateHz/40); // 12.5 ms of stereo 8-bit IQ
 		if (lteAnalysisRunning || length < minimumBytes) return;
 		int targetBytes=sampleRateHz/10;
 		int wanted=Math.min(length & ~1, Math.max(65_536,targetBytes));
 		final byte[] capture=new byte[wanted];
 		System.arraycopy(iqData,(length-wanted)&~1,capture,0,wanted);
+		final double shift=lteMultiCell==null ? 0 : lteMultiCell.correction(centerFreqHz,sampleRateHz);
+		if(centerFreqHz!=lteAnalyzerCenter || sampleRateHz!=lteAnalyzerRate || shift!=lteAnalyzerOffset) {
+			lteAnalyzer=new LteSignalAnalyzer(); lteAnalyzerCenter=centerFreqHz; lteAnalyzerRate=sampleRateHz; lteAnalyzerOffset=shift;
+		}
+		final LteSignalAnalyzer analyzer=lteAnalyzer;
 		lteAnalysisRunning=true;
 		Thread worker=new Thread(() -> {
-			try { latestLteResult=lteAnalyzer.analyze(capture,capture.length,sampleRateHz); }
+			try {
+				byte[] centered=Lte4gMultiCell.center(capture,sampleRateHz,shift);
+				LteSignalAnalyzer.Result result=analyzer.analyze(centered,centered.length,sampleRateHz);
+				for(LteSignalAnalyzer.Candidate candidate:result.candidates) candidate.carrierOffsetHz=shift;
+				if(lteMultiCell==null || (lteMultiCell.isInputCurrent(centerFreqHz,sampleRateHz) && lteMultiCell.correction(centerFreqHz,sampleRateHz)==shift)) latestLteResult=result;
+			}
 			finally { lteAnalysisRunning=false; }
 		},"LTE PSS cell search");
 		worker.setDaemon(true); worker.setPriority(Thread.MIN_PRIORITY); worker.start();
@@ -2258,6 +2281,7 @@ final class SignalQualityTesterFrame extends JFrame {
 			LteSignalAnalyzer.Result lte=active.lteResult;
 			lteConstellationPanel.setResult(lte);
 			for(LteSignalAnalyzer.Candidate candidate:lte.candidates)if(candidate.pci>=0) {
+				if(lteMultiCell!=null && candidate.carrierOffsetHz!=lteMultiCell.correction(active.centerFreqHz,active.sampleRateHz)) continue;
 				if(candidate.si.valid)lteSystemInformation.put(candidate.pci,candidate.si);
 				else if(lteSystemInformation.containsKey(candidate.pci))candidate.si=lteSystemInformation.get(candidate.pci);
 				if(candidate.load.valid){Double previousLoad=lteLoadPercent.get(candidate.pci);lteLoadPercent.put(candidate.pci,previousLoad==null?candidate.load.percent:previousLoad*.7+candidate.load.percent*.3);}

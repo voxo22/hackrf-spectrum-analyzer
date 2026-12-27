@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors
-// Adapted from OnAir core/src/t2/t2pilots.cpp.
-// Based on OnAir by Kristijonas Adomaitis - https://on-air.dev
-// OnAir contributors: https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md
+
 package jspectrumanalyzer.iq;
 
 /** Carrier roles and reference pilot values within a DVB-T2 frame. */

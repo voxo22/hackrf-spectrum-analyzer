@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors
-// OnAir DVB-T2 pilot tables, generated there from gr-dvbt2 (GPL-3.0).
-// Based on OnAir by Kristijonas Adomaitis - https://on-air.dev
-// OnAir contributors: https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md
+
 package jspectrumanalyzer.iq;
 final class Dvbt2PilotTables {
   private static int[] kPilotPn() { return new int[] {

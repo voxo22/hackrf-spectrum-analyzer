@@ -110,7 +110,7 @@ final class NrSignalAnalyzer {
 		return decodePbchDmrs(resampled[0], resampled[1], candidate, config);
 	}
 
-	/** Runs the OnAir-style, tightly bounded Type-0 search for an already
+	/** Tightly bounded Type-0 search for an already
 	 * acquired v2 cell.  The caller first requests only DCI so it can publish a
 	 * useful result before the substantially more expensive PDSCH/LDPC stage. */
 	PssSurveyCandidate decodeSystemInformationV2(byte[] iq, int length, int sampleRateHz,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Adapted from OnAir core/src/t2/t2l1.cpp by Kristijonas Adomaitis and contributors.
+
 package jspectrumanalyzer.iq;
 
 /** Rebuilds the shortened and punctured L1-post LDPC block, for 32K SISO. */

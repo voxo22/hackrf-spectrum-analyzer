@@ -93,9 +93,9 @@ final class LteCellTablePanel extends JPanel {
 					c.sib1.valid?c.sib1.frequencyBand:WAIT,c.tdd?"TDD":"FDD",c.mib.valid?bandwidth(c.mib.bandwidthRb):WAIT,
 					c.mib.valid?c.mib.antennaPorts:WAIT,
 					c.load.valid?String.format(Locale.US,"%.1f %%",c.load.percent):WAIT,
-					String.format(Locale.US,"%.1f %%",c.correlation*100),
-					String.format(Locale.US,"%.1f %%",c.sssCorrelation*100),
-					String.format(Locale.US,"%+.0f Hz",c.cfoHz),
+					Double.isFinite(c.correlation)?String.format(Locale.US,"%.1f %%",c.correlation*100):WAIT,
+					Double.isFinite(c.sssCorrelation)?String.format(Locale.US,"%.1f %%",c.sssCorrelation*100):WAIT,
+					String.format(Locale.US,"%+.0f Hz",c.cfoHz+c.carrierOffsetHz),
 					c.mib.valid?"OK":WAIT,c.sib1.valid?"OK":WAIT
 			});
 		}

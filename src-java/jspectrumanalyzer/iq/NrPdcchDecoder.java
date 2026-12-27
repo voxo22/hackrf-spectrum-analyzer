@@ -61,7 +61,7 @@ final class NrPdcchDecoder {
 	}
 
 	/**
-	 * Bounded Type-0 search used only by NR v2.  It follows OnAir's receiver:
+	 * Bounded Type-0 search used only by NR v2. 
 	 * derive the exact frame/slot/symbol from MIB + iSSB, inspect the occasion's
 	 * two slots, and test only the CSS candidate locations with a Polar list of
 	 * eight.  The search runs after PCI and MIB acquisition.
@@ -275,13 +275,13 @@ final class NrPdcchDecoder {
 		for (int[] location : candidateLocationsV2(config)) {
 			/* The established Java decoder's symbol-major ordering is retained here;
 			 * it is CRC-verified on the real captures.  The bounded locations and
-			 * list fallback still come from OnAir's search strategy. */
+			 * list fallback still come from search strategy. */
 			double[] llr = candidateLlrs(symbols, candidate.pci, survey.slot,
 					survey.firstSymbol, survey.coresetBin0, location[0], location[1], config, 0);
 			Dci dci = decodeDciLlrs(llr, candidate.pci, location, config.rb,
 					listSize, 0, null);
 			if (dci.valid) return dci;
-			/* A weak/frequency-selective CORESET benefits from OnAir's channel
+			/* A weak/frequency-selective CORESET benefits from channel
 			 * estimate: one complex line and residual-noise weight per REG bundle. */
 			llr = candidateLlrsV2(symbols, candidate.pci, survey.slot,
 					survey.firstSymbol, survey.coresetBin0, location[0], location[1], config);
@@ -524,7 +524,7 @@ final class NrPdcchDecoder {
 		return result;
 	}
 
-	/** TS 38.213 Type-0 CSS candidates, matching OnAir's bounded AL4/8/16 set. */
+	/** TS 38.213 Type-0 CSS candidates, matching bounded AL4/8/16 set. */
 	private static int[][] candidateLocationsV2(CoreSetConfig config) {
 		int nCce = config.rb * config.duration / 6;
 		List<int[]> result = new ArrayList<int[]>();
